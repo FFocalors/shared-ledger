@@ -58,10 +58,17 @@ import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -248,6 +255,83 @@ data class ExpenseAttachmentDraftUiState(
 
 internal fun canAddExpenseAttachment(currentCount: Int): Boolean = currentCount in 0 until 10
 
+private val expenseDraftJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
+
+@Serializable
+private data class ExpenseFormDraftSnapshotDto(
+    val ledgerUnitId: String,
+    val originalExpenseId: String? = null,
+    val title: String,
+    val amount: String,
+    val currency: String,
+    val fxRate: String,
+    val payerIds: List<String>,
+    val payerAmounts: Map<String, String>,
+    val splitMethod: String,
+    val manualSplitAmounts: Map<String, String>,
+    val aaParticipantIds: List<String>,
+    val occurredAt: String,
+    val note: String,
+    val iconKey: String,
+    val expenseVersion: Long? = null,
+)
+
+internal fun encodeExpenseFormDraft(draft: ExpenseFormDraft): String = expenseDraftJson.encodeToString(
+    ExpenseFormDraftSnapshotDto(
+        ledgerUnitId = draft.ledgerUnitId,
+        originalExpenseId = draft.originalExpenseId,
+        title = draft.title,
+        amount = draft.amount,
+        currency = draft.currency,
+        fxRate = draft.fxRate,
+        payerIds = draft.payerIds,
+        payerAmounts = draft.payerAmounts,
+        splitMethod = draft.splitMethod.name,
+        manualSplitAmounts = draft.manualSplitAmounts,
+        aaParticipantIds = draft.aaParticipantIds,
+        occurredAt = draft.occurredAt,
+        note = draft.note,
+        iconKey = draft.iconKey,
+        expenseVersion = draft.expenseVersion,
+    ),
+)
+
+internal fun decodeExpenseFormDraft(raw: String): ExpenseFormDraft? = runCatching {
+    val dto = expenseDraftJson.decodeFromString<ExpenseFormDraftSnapshotDto>(raw)
+    ExpenseFormDraft(
+        ledgerUnitId = dto.ledgerUnitId,
+        originalExpenseId = dto.originalExpenseId,
+        title = dto.title,
+        amount = dto.amount,
+        currency = dto.currency,
+        fxRate = dto.fxRate,
+        payerIds = dto.payerIds,
+        payerAmounts = dto.payerAmounts,
+        splitMethod = runCatching { ExpenseSplitMethod.valueOf(dto.splitMethod) }
+            .getOrDefault(ExpenseSplitMethod.Aa),
+        manualSplitAmounts = dto.manualSplitAmounts,
+        aaParticipantIds = dto.aaParticipantIds,
+        occurredAt = dto.occurredAt,
+        note = dto.note,
+        iconKey = dto.iconKey,
+        expenseVersion = dto.expenseVersion,
+    )
+}.getOrNull()
+
+internal val ExpenseFormDraftSaver: Saver<ExpenseFormDraft, String> = Saver(
+    save = { draft -> encodeExpenseFormDraft(draft) },
+    restore = { raw -> decodeExpenseFormDraft(raw) },
+)
+
+private fun encodeStringMap(map: Map<String, String>): String =
+    expenseDraftJson.encodeToString(map)
+
+private fun decodeStringMap(raw: String): Map<String, String> =
+    runCatching { expenseDraftJson.decodeFromString<Map<String, String>>(raw) }.getOrDefault(emptyMap())
+
 /** Stitch 原版新增消费结构，输入事实由宿主 ViewModel 校验并提交。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -265,6 +349,7 @@ fun NewExpenseScreen(
     attachments: List<ExpenseAttachmentDraftUiState> = emptyList(),
     isSubmitting: Boolean = false,
     errorMessage: String? = null,
+    readOnlyBannerMessage: String? = null,
     onBack: () -> Unit = {},
     onSave: (ExpenseFormDraft) -> Unit = {},
     onRefreshConfirmation: (() -> Unit)? = null,
@@ -286,23 +371,53 @@ fun NewExpenseScreen(
         else -> null
     }
     val displayedErrorMessage = errorMessage ?: participantScopeMessage
-    val seed = remember(mode, initialDraft, ledgerUnitId, safeParticipants, baseCurrency, currentParticipantId) {
-        initialDraft ?: createDefaultExpenseDraft(
-            ledgerUnitId = ledgerUnitId,
-            participants = safeParticipants,
-            baseCurrency = baseCurrency,
-            defaultPayerParticipantId = currentParticipantId,
-        ).let { draft -> if (mode == ExpenseFormMode.Refund) draft.copy(title = "退款") else draft }
+    var initializedFromInitialDraft by rememberSaveable(mode, ledgerUnitId) {
+        mutableStateOf(initialDraft != null)
     }
-    var draft by remember(mode, seed) { mutableStateOf(seed) }
-    val refundPayerWeights = remember(mode, seed) { seed.payerAmounts }
-    val initialOccurredAt = remember(mode, seed) { parseExpenseOccurredAt(seed.occurredAt) }
-    var selectedDate by remember(mode, seed) { mutableStateOf(initialOccurredAt.toLocalDate()) }
-    var selectedTime by remember(mode, seed) { mutableStateOf(initialOccurredAt.toLocalTime().withSecond(0).withNano(0)) }
+    var userModifiedPayer by rememberSaveable(mode, ledgerUnitId) {
+        mutableStateOf(false)
+    }
+    var userModifiedAaParticipants by rememberSaveable(mode, ledgerUnitId) {
+        mutableStateOf(false)
+    }
+    var draft by rememberSaveable(mode, ledgerUnitId, stateSaver = ExpenseFormDraftSaver) {
+        mutableStateOf(
+            initialDraft ?: createDefaultExpenseDraft(
+                ledgerUnitId = ledgerUnitId,
+                participants = safeParticipants,
+                baseCurrency = baseCurrency,
+                defaultPayerParticipantId = currentParticipantId,
+            ).let { defaultDraft -> if (mode == ExpenseFormMode.Refund) defaultDraft.copy(title = "退款") else defaultDraft },
+        )
+    }
+    var refundPayerWeightsJson by rememberSaveable(mode, ledgerUnitId) {
+        mutableStateOf(encodeStringMap(initialDraft?.payerAmounts.orEmpty()))
+    }
+    val refundPayerWeights = remember(refundPayerWeightsJson) {
+        decodeStringMap(refundPayerWeightsJson)
+    }
+    var selectedDateEpochDay by rememberSaveable(mode, ledgerUnitId) {
+        mutableLongStateOf(parseExpenseOccurredAt(draft.occurredAt).toLocalDate().toEpochDay())
+    }
+    var selectedTimeSecondOfDay by rememberSaveable(mode, ledgerUnitId) {
+        mutableIntStateOf(parseExpenseOccurredAt(draft.occurredAt).toLocalTime().withSecond(0).withNano(0).toSecondOfDay())
+    }
+    val selectedDate = LocalDate.ofEpochDay(selectedDateEpochDay)
+    val selectedTime = LocalTime.ofSecondOfDay(selectedTimeSecondOfDay.toLong())
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
     var showCurrencyMenu by remember { mutableStateOf(false) }
     var showIconPicker by remember { mutableStateOf(false) }
+    LaunchedEffect(initialDraft, mode, ledgerUnitId) {
+        if (initialDraft != null && !initializedFromInitialDraft) {
+            draft = initialDraft
+            refundPayerWeightsJson = encodeStringMap(initialDraft.payerAmounts)
+            val parsed = parseExpenseOccurredAt(initialDraft.occurredAt)
+            selectedDateEpochDay = parsed.toLocalDate().toEpochDay()
+            selectedTimeSecondOfDay = parsed.toLocalTime().withSecond(0).withNano(0).toSecondOfDay()
+            initializedFromInitialDraft = true
+        }
+    }
     val currencyOptions = remember(supportedCurrencies, baseCurrency) {
         // Keep the activity base currency first, but do not use its code as a
         // display name. That was the source of labels such as "CNY CNY".
@@ -356,15 +471,33 @@ fun NewExpenseScreen(
             ExpenseFormMode.Edit -> Unit
         }
     }
-    LaunchedEffect(participantScopeReady, safeParticipants) {
+    LaunchedEffect(participantScopeReady, safeParticipants, currentParticipantId, mode) {
         if (participantScopeReady) {
             val eligibleIds = safeParticipants.mapTo(hashSetOf(), ExpenseFormParticipant::id)
-            draft = draft.copy(
-                payerIds = draft.payerIds.filter { it in eligibleIds },
-                payerAmounts = draft.payerAmounts.filterKeys { it in eligibleIds },
-                manualSplitAmounts = draft.manualSplitAmounts.filterKeys { it in eligibleIds },
-                aaParticipantIds = draft.aaParticipantIds.filter { it in eligibleIds },
-            )
+            var nextPayerIds = draft.payerIds.filter { it in eligibleIds }
+            if (mode == ExpenseFormMode.Create && !userModifiedPayer && nextPayerIds.isEmpty() && safeParticipants.isNotEmpty()) {
+                val defaultPayer = currentParticipantId?.takeIf { it in eligibleIds }
+                    ?: safeParticipants.first().id
+                nextPayerIds = listOf(defaultPayer)
+            }
+            var nextAaIds = draft.aaParticipantIds.filter { it in eligibleIds }
+            if (!userModifiedAaParticipants && nextAaIds.isEmpty() && safeParticipants.isNotEmpty()) {
+                nextAaIds = safeParticipants.map(ExpenseFormParticipant::id)
+            }
+            val nextPayerAmounts = draft.payerAmounts.filterKeys { it in eligibleIds }
+            val nextManualSplits = draft.manualSplitAmounts.filterKeys { it in eligibleIds }
+            if (nextPayerIds != draft.payerIds ||
+                nextPayerAmounts != draft.payerAmounts ||
+                nextManualSplits != draft.manualSplitAmounts ||
+                nextAaIds != draft.aaParticipantIds
+            ) {
+                draft = draft.copy(
+                    payerIds = nextPayerIds,
+                    payerAmounts = nextPayerAmounts,
+                    manualSplitAmounts = nextManualSplits,
+                    aaParticipantIds = nextAaIds,
+                )
+            }
         }
     }
     val title = when (mode) {
@@ -424,7 +557,7 @@ fun NewExpenseScreen(
                         else -> "保存"
                     },
                     onClick = {
-                        if (!isSubmitting && onRefreshConfirmation == null && hasRateForSave) {
+                        if (!isSubmitting && onRefreshConfirmation == null && hasRateForSave && readOnlyBannerMessage == null) {
                             val isInvalid = amount <= BigDecimal.ZERO || (draft.splitMethod == ExpenseSplitMethod.Manual && !isSplitBalanced)
                             if (isInvalid) {
                                 haptics.reject()
@@ -436,7 +569,7 @@ fun NewExpenseScreen(
                             haptics.reject()
                         }
                     },
-                    enabled = !isSubmitting && onRefreshConfirmation == null && !isOffline && hasRateForSave && participantScopeReady && safeParticipants.isNotEmpty(),
+                    enabled = !isSubmitting && onRefreshConfirmation == null && !isOffline && hasRateForSave && participantScopeReady && safeParticipants.isNotEmpty() && readOnlyBannerMessage == null,
                     icon = Icons.Rounded.Save,
                 )
             }
@@ -452,6 +585,11 @@ fun NewExpenseScreen(
             contentPadding = PaddingValues(SharedLedgerDimens.PageHorizontalPadding, innerPadding.calculateTopPadding() + SharedLedgerSpacing.Medium, SharedLedgerDimens.PageHorizontalPadding, innerPadding.calculateBottomPadding() + SharedLedgerSpacing.Medium),
             verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.Large),
         ) {
+            if (!readOnlyBannerMessage.isNullOrBlank()) {
+                item("readonly-banner") {
+                    ErrorBanner(readOnlyBannerMessage)
+                }
+            }
             item("amount") {
                 FormSection {
                     if (presentationOnly) {
@@ -584,6 +722,7 @@ fun NewExpenseScreen(
                         safeParticipants.forEachIndexed { index, participant ->
                             val selected = participant.id in draft.payerIds
                             PayerRow(participant, index, selected, draft.payerAmounts[participant.id].orEmpty(), draft.currency, keypad, {
+                                userModifiedPayer = true
                                 val next = if (selected) draft.payerIds - participant.id else draft.payerIds + participant.id
                                 val nextAmounts = if (selected) {
                                     // Deselecting a payer must not leave a visible
@@ -594,6 +733,7 @@ fun NewExpenseScreen(
                                 }
                                 draft = draft.copy(payerIds = next, payerAmounts = nextAmounts)
                             }, { value ->
+                                userModifiedPayer = true
                                 val parsed = value.trim().toBigDecimalOrNull()
                                 val hasPositiveAmount = parsed != null && parsed > BigDecimal.ZERO
                                 val isSelected = participant.id in draft.payerIds
@@ -708,6 +848,7 @@ fun NewExpenseScreen(
                                         if (!presentationOnly) {
                                             Modifier.clickable {
                                                 haptics.snap()
+                                                userModifiedAaParticipants = true
                                                 draft = draft.copy(
                                                     aaParticipantIds = if (selected) draft.aaParticipantIds - participant.id else draft.aaParticipantIds + participant.id,
                                                 )
@@ -919,7 +1060,7 @@ fun NewExpenseScreen(
                     onClick = {
                         datePickerState.selectedDateMillis
                             ?.let(::pickerMillisToExpenseDate)
-                            ?.let { selectedDate = it }
+                            ?.let { selectedDateEpochDay = it.toEpochDay() }
                         showDatePicker = false
                         showTimePicker = true
                     },
@@ -944,8 +1085,9 @@ fun NewExpenseScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        selectedTime = LocalTime.of(timePickerState.hour, timePickerState.minute)
-                        draft = draft.copy(occurredAt = expenseOccurredAt(selectedDate, selectedTime))
+                        val pickedTime = LocalTime.of(timePickerState.hour, timePickerState.minute)
+                        selectedTimeSecondOfDay = pickedTime.toSecondOfDay()
+                        draft = draft.copy(occurredAt = expenseOccurredAt(selectedDate, pickedTime))
                         showTimePicker = false
                     },
                 ) { Text("确定") }

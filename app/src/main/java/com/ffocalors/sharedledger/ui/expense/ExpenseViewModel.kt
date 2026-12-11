@@ -37,14 +37,18 @@ import com.ffocalors.sharedledger.ui.screens.ExpenseSplitUiState
 import com.ffocalors.sharedledger.ui.util.UiDateTimeFormatter
 import com.ffocalors.sharedledger.ui.cache.QueryCacheKey
 import com.ffocalors.sharedledger.ui.cache.QueryCacheState
+import com.ffocalors.sharedledger.ui.cache.QuerySnapshotStore
 import com.ffocalors.sharedledger.ui.cache.SessionQueryCache
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
 import java.math.BigDecimal
 import java.time.Instant
 
@@ -109,6 +113,8 @@ class ExpenseViewModel(
     val currentUserId: String,
     private val shareRepository: ParticipantExpenseShareRepository = ParticipantExpenseShareRepositoryFactory.create(),
     private val queryCache: SessionQueryCache = SessionQueryCache(),
+    private val snapshotStore: QuerySnapshotStore? = null,
+    private val snapshotDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
     private val listStates = mutableMapOf<String, MutableStateFlow<ExpenseListUiState>>()
     private val detailStates = mutableMapOf<String, MutableStateFlow<ExpenseDetailRouteState>>()
@@ -124,14 +130,24 @@ class ExpenseViewModel(
     fun loadByActivity(activityId: String, force: Boolean = false, baseCurrency: String = "CNY") {
         val key = activityKey(activityId)
         val state = listStates.getOrPut(key) { MutableStateFlow(ExpenseListUiState()) }
-        val cached = queryCache.read(listCacheKey(key, baseCurrency))
-        if (!force && cached.state == QueryCacheState.Fresh && cached.value != null) {
-            state.value = cached.value.copy(isLoading = false, isRefreshing = false)
+        val cacheKey = listCacheKey(key, baseCurrency)
+        var cached = queryCache.read(cacheKey)
+        if (cached.state == QueryCacheState.Miss) {
+            snapshotStore?.readExpenseList(currentUserId, key, baseCurrency, activityId)?.let { snapshot ->
+                queryCache.seed(cacheKey, snapshot.value, snapshot.storedAtMillis)
+                cached = queryCache.read(cacheKey)
+            }
+        }
+        val cachedValue = cached.value
+        if (!force && cached.state == QueryCacheState.Fresh && cachedValue != null) {
+            state.value = cachedValue.copy(isLoading = false, isRefreshing = false)
             return
         }
         loadList(
             key = key,
-            cacheKey = listCacheKey(key, baseCurrency),
+            cacheKey = cacheKey,
+            snapshotActivityId = activityId,
+            snapshotScopeKey = key,
             cached = cached.value,
             expenseBlock = { repository.listByActivity(activityId, includeDeleted = true) },
             shareBlock = { shareRepository.getForActivity(activityId, currentUserId) },
@@ -152,14 +168,24 @@ class ExpenseViewModel(
         val key = ledgerKey(ledgerUnitId)
         val cacheScope = if (activityId.isBlank()) key else "activity:$activityId:$key"
         val state = listStates.getOrPut(key) { MutableStateFlow(ExpenseListUiState()) }
-        val cached = queryCache.read(listCacheKey(cacheScope, baseCurrency))
-        if (!force && cached.state == QueryCacheState.Fresh && cached.value != null) {
-            state.value = cached.value.copy(isLoading = false, isRefreshing = false)
+        val cacheKey = listCacheKey(cacheScope, baseCurrency)
+        var cached = queryCache.read(cacheKey)
+        if (cached.state == QueryCacheState.Miss) {
+            snapshotStore?.readExpenseList(currentUserId, cacheScope, baseCurrency, activityId)?.let { snapshot ->
+                queryCache.seed(cacheKey, snapshot.value, snapshot.storedAtMillis)
+                cached = queryCache.read(cacheKey)
+            }
+        }
+        val cachedValue = cached.value
+        if (!force && cached.state == QueryCacheState.Fresh && cachedValue != null) {
+            state.value = cachedValue.copy(isLoading = false, isRefreshing = false)
             return
         }
         loadList(
             key = key,
-            cacheKey = listCacheKey(cacheScope, baseCurrency),
+            cacheKey = cacheKey,
+            snapshotActivityId = activityId,
+            snapshotScopeKey = cacheScope,
             cached = cached.value,
             expenseBlock = { repository.listByLedgerUnit(ledgerUnitId, includeDeleted = true) },
             shareBlock = { shareRepository.getForLedgerUnit(activityId, ledgerUnitId, currentUserId) },
@@ -412,6 +438,8 @@ class ExpenseViewModel(
     private fun loadList(
         key: String,
         cacheKey: QueryCacheKey<ExpenseListUiState>,
+        snapshotActivityId: String,
+        snapshotScopeKey: String,
         cached: ExpenseListUiState?,
         expenseBlock: suspend () -> Result<List<Expense>>,
         shareBlock: suspend () -> Result<ParticipantExpenseShareSnapshot>,
@@ -460,11 +488,29 @@ class ExpenseViewModel(
                 Result.success(expensesResult.getOrThrow().toListUiState(sharesResult.getOrThrow(), currencyCode))
             }
             result.fold(
-                onSuccess = { state.value = it.copy(isLoading = false, isRefreshing = false) },
+                onSuccess = { loaded ->
+                    state.value = loaded.copy(isLoading = false, isRefreshing = false)
+                    snapshotStore?.let { store ->
+                        val storedAt = queryCache.currentTimeMillis()
+                        withContext(snapshotDispatcher) {
+                            store.writeExpenseList(
+                                userId = currentUserId,
+                                scopeKey = snapshotScopeKey,
+                                currencyCode = currencyCode,
+                                state = loaded,
+                                storedAtMillis = storedAt,
+                                activityId = snapshotActivityId,
+                            )
+                        }
+                    }
+                },
                 onFailure = { error ->
                     val kind = error.readFailureKind()
                     if (kind.shouldRemoveCachedRead()) {
                         queryCache.remove(cacheKey)
+                        if (snapshotActivityId.isNotBlank()) {
+                            snapshotStore?.removeExpenseScope(currentUserId, snapshotActivityId)
+                        }
                         state.value = ExpenseListUiState(
                             isLoading = false,
                             isRefreshing = false,
@@ -576,12 +622,20 @@ class ExpenseViewModel(
 
     /** Called by the navigation/realtime bridge after an expense read-model change. */
     fun invalidateActivity(activityId: String? = null) {
-        if (activityId.isNullOrBlank()) queryCache.invalidatePrefix("expense-query:$currentUserId:")
-        else queryCache.invalidatePrefix("expense-query:$currentUserId:activity:$activityId")
+        if (activityId.isNullOrBlank()) {
+            queryCache.invalidatePrefix("expense-query:$currentUserId:")
+            snapshotStore?.clearUser(currentUserId)
+        } else {
+            queryCache.invalidatePrefix("expense-query:$currentUserId:activity:$activityId")
+            snapshotStore?.removeExpenseScope(currentUserId, activityId)
+        }
     }
 
     /** Clears the injected session cache on sign-out/session destruction. */
-    fun clearSessionCache() = queryCache.clear()
+    fun clearSessionCache() {
+        queryCache.clear()
+        snapshotStore?.clearUser(currentUserId)
+    }
 
     private fun userMessage(error: Throwable): String =
         (error as? ExpenseOperationException)?.userMessage ?: ExpenseErrorMapper.toUserMessage(error)
@@ -591,10 +645,11 @@ class ExpenseViewModel(
         private val shareRepository: ParticipantExpenseShareRepository = ParticipantExpenseShareRepositoryFactory.create(),
         private val currentUserId: String,
         private val queryCache: SessionQueryCache = SessionQueryCache(),
+        private val snapshotStore: QuerySnapshotStore? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            ExpenseViewModel(repository, currentUserId, shareRepository, queryCache) as T
+            ExpenseViewModel(repository, currentUserId, shareRepository, queryCache, snapshotStore) as T
     }
 }
 

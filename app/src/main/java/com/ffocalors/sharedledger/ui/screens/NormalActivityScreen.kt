@@ -15,9 +15,13 @@ import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.RequestQuote
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -86,12 +90,14 @@ private val PreviewNormalActivityExpenses = listOf(
 /**
  * 普通活动详情页。活动、参与人和账单由宿主提供，导航意图通过回调交给宿主处理。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NormalActivityScreen(
     activityTitle: String = "",
     participants: List<ParticipantUiModel> = emptyList(),
     activity: ActivityDetail? = null,
     isLoading: Boolean = false,
+    isRefreshing: Boolean = false,
     errorMessage: String? = null,
     expenses: List<ExpenseCardUiModel> = emptyList(),
     totalBaseAmount: BigDecimal? = null,
@@ -100,6 +106,7 @@ fun NormalActivityScreen(
     expenseErrorMessage: String? = null,
     onExpenseRetry: () -> Unit = {},
     onRetry: () -> Unit = {},
+    onRefresh: () -> Unit = onRetry,
     modifier: Modifier = Modifier,
     onBack: () -> Unit = {},
     onTransfer: (() -> Unit)? = {},
@@ -184,19 +191,36 @@ fun NormalActivityScreen(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter,
         ) {
-            LazyColumn(
+            val pullToRefreshState = rememberPullToRefreshState()
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
+                state = pullToRefreshState,
                 modifier = Modifier
                     .widthIn(max = SharedLedgerDimens.ContentMaxWidth)
-                    .fillMaxSize()
-                    .sharedLedgerHazeSource(hazeState),
-                contentPadding = PaddingValues(
-                    start = SharedLedgerDimens.PageHorizontalPadding,
-                    top = innerPadding.calculateTopPadding() + SharedLedgerSpacing.Medium,
-                    end = SharedLedgerDimens.PageHorizontalPadding,
-                    bottom = innerPadding.calculateBottomPadding() + SharedLedgerSpacing.Medium,
-                ),
-                verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.MediumSmall),
+                    .fillMaxSize(),
+                indicator = {
+                    PullToRefreshDefaults.Indicator(
+                        state = pullToRefreshState,
+                        isRefreshing = isRefreshing,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = innerPadding.calculateTopPadding()),
+                    )
+                },
             ) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .sharedLedgerHazeSource(hazeState),
+                    contentPadding = PaddingValues(
+                        start = SharedLedgerDimens.PageHorizontalPadding,
+                        top = innerPadding.calculateTopPadding() + SharedLedgerSpacing.Medium,
+                        end = SharedLedgerDimens.PageHorizontalPadding,
+                        bottom = innerPadding.calculateBottomPadding() + SharedLedgerSpacing.Medium,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.MediumSmall),
+                ) {
                 if (isLoading) {
                     item(key = "activity-state") {
                         LoadingState(message = "正在加载活动…")
@@ -296,6 +320,7 @@ fun NormalActivityScreen(
                             )
                         }
                     }
+                }
                 }
             }
         }

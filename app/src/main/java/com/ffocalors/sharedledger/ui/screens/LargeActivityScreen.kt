@@ -18,9 +18,13 @@ import androidx.compose.material.icons.rounded.RequestQuote
 import androidx.compose.material.icons.rounded.CurrencyExchange
 import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -104,6 +108,7 @@ private val LargeActivitySubActivities = listOf(
  * Detail screen for a large activity. Activity data is supplied by the host;
  * callbacks carry navigation and write intents back to the host.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LargeActivityScreen(
     activityTitle: String = "",
@@ -113,8 +118,10 @@ fun LargeActivityScreen(
     ledgerUnitAmounts: Map<String, BigDecimal> = emptyMap(),
     participantBound: Boolean? = null,
     isLoading: Boolean = false,
+    isRefreshing: Boolean = false,
     errorMessage: String? = null,
     onRetry: () -> Unit = {},
+    onRefresh: () -> Unit = onRetry,
     modifier: Modifier = Modifier,
     onBack: () -> Unit = {},
     onSubActivityClick: (id: String) -> Unit = {},
@@ -208,19 +215,36 @@ fun LargeActivityScreen(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter,
         ) {
-            LazyColumn(
+            val pullToRefreshState = rememberPullToRefreshState()
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
+                state = pullToRefreshState,
                 modifier = Modifier
                     .widthIn(max = SharedLedgerDimens.ContentMaxWidth)
-                    .fillMaxSize()
-                    .sharedLedgerHazeSource(hazeState),
-                contentPadding = PaddingValues(
-                    start = SharedLedgerDimens.PageHorizontalPadding,
-                    top = innerPadding.calculateTopPadding() + SharedLedgerSpacing.Medium,
-                    end = SharedLedgerDimens.PageHorizontalPadding,
-                    bottom = innerPadding.calculateBottomPadding() + SharedLedgerSpacing.Medium,
-                ),
-                verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.MediumSmall),
+                    .fillMaxSize(),
+                indicator = {
+                    PullToRefreshDefaults.Indicator(
+                        state = pullToRefreshState,
+                        isRefreshing = isRefreshing,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = innerPadding.calculateTopPadding()),
+                    )
+                },
             ) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .sharedLedgerHazeSource(hazeState),
+                    contentPadding = PaddingValues(
+                        start = SharedLedgerDimens.PageHorizontalPadding,
+                        top = innerPadding.calculateTopPadding() + SharedLedgerSpacing.Medium,
+                        end = SharedLedgerDimens.PageHorizontalPadding,
+                        bottom = innerPadding.calculateBottomPadding() + SharedLedgerSpacing.Medium,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.MediumSmall),
+                ) {
                 if (isLoading) {
                     item(key = "activity-state") {
                         LoadingState(message = "正在加载活动…")
@@ -305,6 +329,7 @@ fun LargeActivityScreen(
                             AddSubActivityButton(onClick = callback)
                         }
                     }
+                }
                 }
             }
         }

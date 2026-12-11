@@ -151,6 +151,30 @@ class AttachmentCameraFileManager(context: Context) {
 
     fun cleanup(capture: AttachmentCameraCapture): Boolean = capture.cleanup()
 
+    fun restoreCapture(filename: String): AttachmentCameraCapture? {
+        val safeName = filename.trim()
+        if (safeName.isEmpty() || '/' in safeName || '\\' in safeName) return null
+        val file = File(captureDirectory, safeName)
+        if (!file.isFile) return null
+        return runCatching {
+            AttachmentCameraCapture(
+                uri = FileProvider.getUriForFile(applicationContext, authority, file),
+                displayName = file.name,
+                file = file,
+            )
+        }.getOrNull()
+    }
+
+    fun cleanupStaleCaptures(
+        maxAgeMillis: Long = STALE_CAPTURE_MAX_AGE_MILLIS,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Int {
+        val cutoff = nowMillis - maxAgeMillis
+        return captureDirectory.listFiles()
+            ?.count { it.isFile && it.lastModified() < cutoff && it.delete() }
+            ?: 0
+    }
+
     /** Removes abandoned camera files, for example after process death or a canceled flow. */
     fun cleanupAbandonedCaptures(): Int = captureDirectory.listFiles()
         ?.count { it.isFile && it.delete() }
@@ -158,6 +182,7 @@ class AttachmentCameraFileManager(context: Context) {
 
     companion object {
         private const val CAMERA_DIRECTORY = "attachment-camera"
+        private const val STALE_CAPTURE_MAX_AGE_MILLIS = 24 * 60 * 60_000L
         const val FILE_PROVIDER_SUFFIX = ".fileprovider"
     }
 }

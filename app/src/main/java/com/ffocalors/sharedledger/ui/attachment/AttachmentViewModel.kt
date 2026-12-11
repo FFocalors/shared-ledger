@@ -101,11 +101,18 @@ class AttachmentViewModel(
     private val repository: AttachmentRepository = AttachmentRepositoryFactory.create(),
     private val imageProcessor: AttachmentImageProcessor = AttachmentImageProcessor(),
     private val queryCache: SessionQueryCache = SessionQueryCache(),
+    private val draftStore: AttachmentDraftStore? = null,
+    private val draftKey: String? = null,
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(AttachmentUiState())
     val uiState: StateFlow<AttachmentUiState> = _uiState.asStateFlow()
     private val locallyManagedIds = mutableSetOf<String>()
     private val locallyDeletedIds = mutableSetOf<String>()
+    private var restoredDraftsLoaded = false
+
+    init {
+        draftStore?.cleanupStaleDrafts()
+    }
 
     /** The host sets this from the authoritative activity state before exposing write actions. */
     var writesEnabled: Boolean = true
@@ -144,6 +151,7 @@ class AttachmentViewModel(
             if (_uiState.value.scope != scope) {
                 _uiState.value = AttachmentUiState(scope = scope)
             }
+            restoreLocalDraftsForScope(scope)
             showRemote(scope, metadata)
         }
         when {
@@ -161,6 +169,7 @@ class AttachmentViewModel(
         } else {
             _uiState.value = _uiState.value.copy(isLoading = true, errorMessage = null)
         }
+        restoreLocalDraftsForScope(scope)
         return queryCache.getOrLoad(key, loader = loader).fold(
             onSuccess = { metadata ->
                 showRemote(scope, metadata, authoritative = true)
@@ -302,8 +311,27 @@ class AttachmentViewModel(
 
     fun beginExpenseDraft(activityId: String, ledgerUnitId: String): AttachmentUiState {
         val scope = AttachmentScope(activityId, ledgerUnitId, null, AttachmentScopeKind.Expense)
-        _uiState.value = AttachmentUiState(scope = scope)
+        if (_uiState.value.scope != scope) {
+            _uiState.value = AttachmentUiState(scope = scope)
+        }
+        restoreLocalDraftsForScope(scope)
         return _uiState.value
+    }
+
+    private fun restoreLocalDraftsForScope(scope: AttachmentScope) {
+        if (restoredDraftsLoaded) return
+        restoredDraftsLoaded = true
+        val key = draftKey ?: return
+        val drafts = draftStore?.readDrafts(key).orEmpty()
+            .filter { it.scope.activityId == scope.activityId && it.scope.ledgerUnitId == scope.ledgerUnitId }
+            .map { it.copy(scope = scope) }
+        if (drafts.isEmpty()) return
+        drafts.forEach { locallyManagedIds += it.clientId }
+        val existingIds = _uiState.value.items.mapTo(mutableSetOf()) { it.clientId }
+        val toAdd = drafts.filterNot { it.clientId in existingIds }
+        if (toAdd.isNotEmpty()) {
+            _uiState.value = _uiState.value.copy(items = _uiState.value.items + toAdd)
+        }
     }
 
     suspend fun addImage(
@@ -340,6 +368,7 @@ class AttachmentViewModel(
         )
         _uiState.value = _uiState.value.copy(items = _uiState.value.items + item, errorMessage = null)
         locallyManagedIds += clientId
+        draftKey?.let { draftStore?.saveDraftItem(it, item) }
         return AttachmentWriteResult.Accepted(clientId)
     }
 
@@ -420,6 +449,7 @@ class AttachmentViewModel(
                             pendingUpload = null,
                         )
                     }
+                    draftKey?.let { draftStore?.removeDraftItem(it, item.clientId) }
                 }
                 is AttachmentUploadResult.Pending -> {
                     pending += item.clientId
@@ -450,6 +480,7 @@ class AttachmentViewModel(
         _uiState.value = _uiState.value.copy(isWriting = false)
         invalidateScope(targetScope)
         return if (pending.isEmpty() && failed.isEmpty()) {
+            draftKey?.let { draftStore?.clearDraft(it) }
             AttachmentBatchResult.Completed(uploaded)
         } else {
             AttachmentBatchResult.Partial(uploaded, pending, failed)
@@ -585,6 +616,7 @@ class AttachmentViewModel(
                     )
                 }
                 invalidateScope(item.scope)
+                draftKey?.let { draftStore?.removeDraftItem(it, item.clientId) }
                 AttachmentWriteResult.Accepted(item.clientId)
             }
             is AttachmentUploadResult.Pending -> {
@@ -610,16 +642,29 @@ class AttachmentViewModel(
 
     private fun removeItem(clientId: String) {
         _uiState.value = _uiState.value.copy(items = _uiState.value.items.filterNot { it.clientId == clientId })
+        draftKey?.let { draftStore?.removeDraftItem(it, clientId) }
+    }
+
+    override fun onCleared() {
+        draftKey?.let { draftStore?.clearDraft(it) }
+        super.onCleared()
     }
 
     class Factory(
         private val repository: AttachmentRepository = AttachmentRepositoryFactory.create(),
         private val queryCache: SessionQueryCache = SessionQueryCache(),
+        private val draftStore: AttachmentDraftStore? = null,
+        private val draftKey: String? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(AttachmentViewModel::class.java))
-            return AttachmentViewModel(repository, queryCache = queryCache) as T
+            return AttachmentViewModel(
+                repository = repository,
+                queryCache = queryCache,
+                draftStore = draftStore,
+                draftKey = draftKey,
+            ) as T
         }
     }
 }

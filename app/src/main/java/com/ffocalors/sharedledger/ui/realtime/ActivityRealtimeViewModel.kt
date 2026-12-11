@@ -109,8 +109,8 @@ class ActivityRealtimeViewModel(
         _uiState.value = RealtimeUiState()
     }
 
-    fun onForeground() {
-        coordinator?.onForeground()
+    fun onForeground(forceRefreshDomains: Boolean = true) {
+        coordinator?.onForeground(forceRefreshDomains)
     }
 
     override fun onCleared() {

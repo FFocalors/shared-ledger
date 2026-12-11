@@ -2,6 +2,7 @@ package com.ffocalors.sharedledger.data.exchange
 
 import android.content.Context
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.ffocalors.sharedledger.BuildConfig
@@ -100,6 +101,8 @@ interface ExchangeRateCache {
     suspend fun write(rate: ExchangeRate)
     suspend fun readSupportedCurrencies(): List<SupportedExchangeCurrency>?
     suspend fun writeSupportedCurrencies(currencies: List<SupportedExchangeCurrency>)
+    suspend fun readLastSyncedAtMillis(): Long? = null
+    suspend fun writeLastSyncedAtMillis(epochMillis: Long) = Unit
 }
 
 class PreferencesExchangeRateCache(private val context: Context) : ExchangeRateCache {
@@ -166,17 +169,33 @@ class PreferencesExchangeRateCache(private val context: Context) : ExchangeRateC
         }
     }
 
+    override suspend fun readLastSyncedAtMillis(): Long? =
+        context.exchangeRateDataStore.data.map { prefs -> prefs[LAST_SYNCED_AT_KEY] }.first()
+
+    override suspend fun writeLastSyncedAtMillis(epochMillis: Long) {
+        context.exchangeRateDataStore.edit { prefs ->
+            prefs[LAST_SYNCED_AT_KEY] = epochMillis
+        }
+    }
+
     private companion object {
         val SUPPORTED_CURRENCIES_KEY = stringPreferencesKey("supported_currencies")
+        val LAST_SYNCED_AT_KEY = longPreferencesKey("last_synced_at_millis")
     }
 }
 
 interface ExchangeRateRepository {
     suspend fun listSupportedCurrencies(): Result<List<SupportedExchangeCurrency>>
+    suspend fun readCachedSupportedCurrencies(): Result<List<SupportedExchangeCurrency>?> = Result.success(null)
     suspend fun getRate(baseCurrency: String, quoteCurrency: String): Result<ExchangeRate>
+    suspend fun readCachedRate(baseCurrency: String, quoteCurrency: String): Result<ExchangeRate?> = Result.success(null)
     suspend fun readCachedRates(baseCurrency: String): Result<List<ExchangeRate>>
     suspend fun getSyncStatus(): Result<ExchangeRateSyncStatus>
     suspend fun syncExchangeRates(): Result<Unit>
+    suspend fun shouldSyncExchangeRates(
+        cooldownMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Boolean = true
 }
 
 class SupabaseExchangeRateRepository(
@@ -191,6 +210,17 @@ class SupabaseExchangeRateRepository(
             .map { SupportedExchangeCurrency(it.currencyCode.trim(), it.displayName, it.observedAt) }
             .also { cache.writeSupportedCurrencies(it) }
     }.recoverCatching { error -> cache.readSupportedCurrencies() ?: throw error }
+
+    override suspend fun readCachedSupportedCurrencies(): Result<List<SupportedExchangeCurrency>?> = runCatching {
+        cache.readSupportedCurrencies()
+    }
+
+    override suspend fun readCachedRate(baseCurrency: String, quoteCurrency: String): Result<ExchangeRate?> {
+        val base = baseCurrency.trim().uppercase()
+        val quote = quoteCurrency.trim().uppercase()
+        if (base == quote) return Result.success(ExchangeRate(base, quote, BigDecimal.ONE, null, "same_currency"))
+        return runCatching { cache.read(base, quote) }
+    }
 
     override suspend fun getRate(baseCurrency: String, quoteCurrency: String): Result<ExchangeRate> {
         val base = baseCurrency.trim().uppercase()
@@ -222,6 +252,11 @@ class SupabaseExchangeRateRepository(
             .let { ExchangeRateSyncStatus(it.lastAttemptedAt, it.lastSucceededAt, it.lastEcbObservedAt, it.nextAttemptAt, it.lastErrorCode) }
     }
 
+    override suspend fun shouldSyncExchangeRates(cooldownMillis: Long, nowMillis: Long): Boolean {
+        val lastSyncedAt = runCatching { cache.readLastSyncedAtMillis() }.getOrNull() ?: return true
+        return (nowMillis - lastSyncedAt) >= cooldownMillis
+    }
+
     override suspend fun syncExchangeRates(): Result<Unit> = runCatching {
         val accessToken = client.auth.currentSessionOrNull()?.accessToken.orEmpty()
         require(accessToken.isNotBlank()) { "登录会话已失效，请重新登录" }
@@ -235,6 +270,7 @@ class SupabaseExchangeRateRepository(
         } finally {
             http.close()
         }
+        cache.writeLastSyncedAtMillis(System.currentTimeMillis())
     }
 }
 
@@ -252,4 +288,5 @@ class UnavailableExchangeRateRepository : ExchangeRateRepository {
     override suspend fun readCachedRates(baseCurrency: String) = unavailable<List<ExchangeRate>>()
     override suspend fun getSyncStatus() = unavailable<ExchangeRateSyncStatus>()
     override suspend fun syncExchangeRates() = unavailable<Unit>()
+    override suspend fun shouldSyncExchangeRates(cooldownMillis: Long, nowMillis: Long) = false
 }

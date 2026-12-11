@@ -15,10 +15,19 @@ import com.ffocalors.sharedledger.data.activity.Participant
 import com.ffocalors.sharedledger.data.activity.SubActivityLifecycleResult
 import com.ffocalors.sharedledger.data.expense.ParticipantExpenseShareRepository
 import com.ffocalors.sharedledger.data.expense.ParticipantExpenseShareSnapshot
+import com.ffocalors.sharedledger.data.exchange.ExchangeRate
+import com.ffocalors.sharedledger.data.exchange.ExchangeRateRepository
+import com.ffocalors.sharedledger.data.exchange.ExchangeRateSyncStatus
+import com.ffocalors.sharedledger.data.exchange.SupportedExchangeCurrency
+import com.ffocalors.sharedledger.ui.components.ActivityCardUiModel
+import com.ffocalors.sharedledger.ui.components.ActivityKind
+import com.ffocalors.sharedledger.ui.components.ActivityStatus
 import com.ffocalors.sharedledger.ui.screens.JoinActivityStatus
+import com.ffocalors.sharedledger.ui.cache.InMemoryQuerySnapshotStore
 import com.ffocalors.sharedledger.ui.cache.QueryCacheKey
 import com.ffocalors.sharedledger.ui.cache.QueryCacheState
 import com.ffocalors.sharedledger.ui.cache.SessionQueryCache
+import java.math.BigDecimal
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -580,6 +589,133 @@ class ActivityViewModelTest {
         advanceUntilIdle()
 
         assertEquals(1, viewModel.personalOverview.value.overview?.initiatedCount)
+    }
+
+    @Test
+    fun snapshotStoreSeedsHomeAndDetailWithoutNetworkAndCleansOnDeleteOrPermissionDenied() = runTest(dispatcher) {
+        Dispatchers.setMain(dispatcher)
+        val snapshotStore = InMemoryQuerySnapshotStore()
+        val card = ActivityCardUiModel(
+            name = "京都旅行",
+            kind = ActivityKind.Large,
+            participantCount = 1,
+            status = ActivityStatus.InProgress,
+            totalAmount = BigDecimal("100.0"),
+            currencyCode = "CNY",
+            updatedAt = "刚刚更新",
+            activityId = "activity-1",
+            amountAvailable = true,
+        )
+        val repository = FakeActivityRepository(summary).apply { activities = listOf(summary) }
+        val storedAt = 10_000L
+        snapshotStore.writeHome("user-1", listOf(card), storedAt)
+        snapshotStore.writeActivityDetail("user-1", "activity-1", repository.detailFor(summary), storedAt)
+
+        val cache = SessionQueryCache(
+            ttlMillis = SessionQueryCache.APP_QUERY_TTL_MILLIS,
+            clock = { 20_000L },
+            refreshScope = this,
+        )
+        val viewModel = ActivityViewModel(
+            repository = repository,
+            currentUserId = "user-1",
+            participantExpenseShareRepository = FakeParticipantExpenseShareRepository(),
+            queryCache = cache,
+            snapshotStore = snapshotStore,
+        )
+
+        // 构造完成首帧即可看到首页快照与详情快照，命中 10 分钟 TTL 零网络请求
+        assertEquals("京都旅行", viewModel.home.value.activities.single().name)
+        assertFalse(viewModel.home.value.isLoading)
+        assertEquals("日本旅行", viewModel.detail("activity-1").value.detail?.summary?.name)
+        viewModel.loadHome()
+        viewModel.loadDetail("activity-1")
+        advanceUntilIdle()
+        assertEquals(0, repository.detailCalls.get())
+
+        // 权限拒绝时立即清除本地快照
+        repository.detailResult = Result.failure(
+            ActivityOperationException("无权访问", kind = ActivityFailureKind.PermissionDenied),
+        )
+        viewModel.loadDetail("activity-1", force = true)
+        advanceUntilIdle()
+        assertNull(snapshotStore.readActivityDetail("user-1", "activity-1"))
+        assertNull(snapshotStore.readHome("user-1"))
+    }
+
+    @Test
+    fun loadPersonalOverviewReusesFreshCacheWhileRefreshAlwaysReloads() = runTest(dispatcher) {
+        Dispatchers.setMain(dispatcher)
+        val repository = FakeActivityRepository(summary).apply { activities = listOf(summary) }
+        val cache = SessionQueryCache(
+            ttlMillis = SessionQueryCache.APP_QUERY_TTL_MILLIS,
+            clock = { 10_000L },
+            refreshScope = this,
+        )
+        val viewModel = ActivityViewModel(repository, "user-1", queryCache = cache)
+
+        viewModel.loadPersonalOverview()
+        advanceUntilIdle()
+        assertEquals(1, repository.detailCalls.get())
+
+        viewModel.loadPersonalOverview()
+        advanceUntilIdle()
+        assertEquals(1, repository.detailCalls.get())
+
+        viewModel.loadPersonalOverview(force = true)
+        advanceUntilIdle()
+        assertEquals(2, repository.detailCalls.get())
+    }
+
+    @Test
+    fun exchangeRateSyncRespectsSixHourCooldownAndSameCurrencySkipsSync() = runTest(dispatcher) {
+        Dispatchers.setMain(dispatcher)
+        val exchangeRepo = FakeExchangeRateRepository()
+        val viewModel = ActivityViewModel(
+            repository = FakeActivityRepository(summary),
+            currentUserId = "user-1",
+            exchangeRateRepository = exchangeRepo,
+        )
+        advanceUntilIdle()
+        assertEquals(listOf("USD"), viewModel.supportedCurrencies.value.map { it.code })
+
+        // 同币种直接本地填充 1，不发同步请求
+        viewModel.refreshExchangeRate("CNY", "CNY")
+        advanceUntilIdle()
+        assertEquals(0, exchangeRepo.syncCalls)
+        assertEquals(BigDecimal.ONE, viewModel.exchangeRates.value["CNY:CNY"]?.rate)
+
+        // 在 6 小时冷却期内，refreshExchangeRates(force = false) 不触发 syncExchangeRates
+        exchangeRepo.shouldSync = false
+        viewModel.refreshExchangeRates(force = false)
+        advanceUntilIdle()
+        assertEquals(0, exchangeRepo.syncCalls)
+
+        // 冷却到期后触发一次 sync
+        exchangeRepo.shouldSync = true
+        viewModel.refreshExchangeRates(force = false)
+        advanceUntilIdle()
+        assertEquals(1, exchangeRepo.syncCalls)
+    }
+
+    private class FakeExchangeRateRepository : ExchangeRateRepository {
+        var syncCalls = 0
+        var shouldSync = false
+        val currencies = listOf(SupportedExchangeCurrency("USD", "美元", null))
+
+        override suspend fun listSupportedCurrencies() = Result.success(currencies)
+        override suspend fun readCachedSupportedCurrencies() = Result.success(currencies)
+        override suspend fun getRate(baseCurrency: String, quoteCurrency: String) =
+            Result.success(ExchangeRate(baseCurrency, quoteCurrency, BigDecimal("7.1"), null, "ECB_REFERENCE"))
+        override suspend fun readCachedRate(baseCurrency: String, quoteCurrency: String) =
+            Result.success<ExchangeRate?>(null)
+        override suspend fun readCachedRates(baseCurrency: String) = Result.success(emptyList<ExchangeRate>())
+        override suspend fun getSyncStatus() = Result.success(ExchangeRateSyncStatus(null, null, null, null, null))
+        override suspend fun syncExchangeRates(): Result<Unit> {
+            syncCalls++
+            return Result.success(Unit)
+        }
+        override suspend fun shouldSyncExchangeRates(cooldownMillis: Long, nowMillis: Long) = shouldSync
     }
 
     private val summary = ActivitySummary(

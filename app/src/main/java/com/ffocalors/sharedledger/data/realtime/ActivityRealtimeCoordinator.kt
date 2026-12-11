@@ -169,8 +169,18 @@ class ActivityRealtimeCoordinator(
         mutableState.value = ActivityRealtimeState()
     }
 
-    fun onForeground() {
-        refreshScopeThenRequestAll()
+    fun onForeground(forceRefreshDomains: Boolean = true) {
+        if (forceRefreshDomains) {
+            refreshScopeThenRequestAll()
+            return
+        }
+        val current = active ?: return
+        val connection = mutableState.value.connectionState
+        if (connection == ActivityRealtimeConnectionState.Disconnected ||
+            connection == ActivityRealtimeConnectionState.Failed
+        ) {
+            start(current.activityId)
+        }
     }
 
     fun onReconnect() {

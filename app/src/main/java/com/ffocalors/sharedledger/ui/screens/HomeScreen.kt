@@ -42,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -116,8 +117,10 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     activities: List<ActivityCardUiModel> = emptyList(),
     isLoading: Boolean = false,
+    isRefreshing: Boolean = false,
     errorMessage: String? = null,
     onRetry: () -> Unit = {},
+    onRefresh: () -> Unit = onRetry,
     onFabClick: () -> Unit = {},
     onCreateActivity: () -> Unit = {},
     onJoinActivity: () -> Unit = {},
@@ -241,8 +244,10 @@ fun HomeScreen(
                             HomeActivityList(
                                 activities = visibleActivities,
                                 isLoading = isLoading,
+                                isRefreshing = isRefreshing,
                                 errorMessage = errorMessage,
                                 onRetry = onRetry,
+                                onRefresh = onRefresh,
                                 onActivityClick = onActivityClick,
                                 showAmount = true,
                                 emptyTitle = "暂无进行中的活动",
@@ -256,8 +261,10 @@ fun HomeScreen(
                             HomeActivityList(
                                 activities = archivedActivities,
                                 isLoading = isLoading,
+                                isRefreshing = isRefreshing,
                                 errorMessage = errorMessage,
                                 onRetry = onRetry,
+                                onRefresh = onRefresh,
                                 onActivityClick = onActivityClick,
                                 showAmount = false,
                                 emptyTitle = "暂无已归档活动",
@@ -461,12 +468,15 @@ private fun HomeTabs(
 /**
  * 独立的活动列表容器，各自维护滚动状态并支持毛玻璃虚化
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeActivityList(
     activities: List<ActivityCardUiModel>,
     isLoading: Boolean,
+    isRefreshing: Boolean,
     errorMessage: String?,
     onRetry: () -> Unit,
+    onRefresh: () -> Unit,
     onActivityClick: (ActivityCardUiModel) -> Unit,
     showAmount: Boolean,
     emptyTitle: String,
@@ -475,36 +485,42 @@ private fun HomeActivityList(
     hazeState: dev.chrisbanes.haze.HazeState,
     modifier: Modifier = Modifier,
 ) {
-    LazyColumn(
-        modifier = modifier
-            .fillMaxSize()
-            .sharedLedgerHazeSource(hazeState),
-        verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.Medium),
-        contentPadding = contentPadding,
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = modifier.fillMaxSize(),
     ) {
-        if (isLoading) {
-            items(3, key = { "home-skeleton-$it" }) {
-                HomeActivityCardSkeleton(modifier = Modifier.animateItem())
-            }
-        } else if (errorMessage != null) {
-            item { ErrorState(message = errorMessage, onRetry = onRetry) }
-        } else if (activities.isEmpty()) {
-            item {
-                EmptyState(
-                    title = emptyTitle,
-                    description = emptyDescription,
-                )
-            }
-        } else {
-            items(activities, key = { it.activityId }) { activity ->
-                HomeActivityCard(
-                    activity = activity,
-                    onClick = { onActivityClick(activity) },
-                    modifier = Modifier
-                        .animateItem()
-                        .padding(horizontal = SharedLedgerDimens.PageHorizontalPadding),
-                    showAmount = showAmount,
-                )
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .sharedLedgerHazeSource(hazeState),
+            verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.Medium),
+            contentPadding = contentPadding,
+        ) {
+            if (isLoading) {
+                items(3, key = { "home-skeleton-$it" }) {
+                    HomeActivityCardSkeleton(modifier = Modifier.animateItem())
+                }
+            } else if (errorMessage != null) {
+                item { ErrorState(message = errorMessage, onRetry = onRetry) }
+            } else if (activities.isEmpty()) {
+                item {
+                    EmptyState(
+                        title = emptyTitle,
+                        description = emptyDescription,
+                    )
+                }
+            } else {
+                items(activities, key = { it.activityId }) { activity ->
+                    HomeActivityCard(
+                        activity = activity,
+                        onClick = { onActivityClick(activity) },
+                        modifier = Modifier
+                            .animateItem()
+                            .padding(horizontal = SharedLedgerDimens.PageHorizontalPadding),
+                        showAmount = showAmount,
+                    )
+                }
             }
         }
     }

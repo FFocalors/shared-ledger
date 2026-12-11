@@ -100,8 +100,10 @@ import com.ffocalors.sharedledger.ui.attachment.toNewExpenseUiState
 import com.ffocalors.sharedledger.ui.financial.FinancialReadViewModel
 import com.ffocalors.sharedledger.ui.realtime.ActivityRealtimeViewModel
 import com.ffocalors.sharedledger.ui.auth.PasswordChangeUiState
+import com.ffocalors.sharedledger.ui.cache.DiskQuerySnapshotStore
 import com.ffocalors.sharedledger.ui.cache.QueryCacheKey
 import com.ffocalors.sharedledger.ui.cache.QueryCacheState
+import com.ffocalors.sharedledger.ui.cache.QuerySnapshotStore
 import com.ffocalors.sharedledger.ui.cache.SessionQueryCache
 import com.ffocalors.sharedledger.data.exchange.ExchangeRateRepositoryFactory
 import com.ffocalors.sharedledger.ui.profile.PersonalOverview
@@ -162,7 +164,14 @@ fun SharedLedgerApp(
     pendingAuthDeepLink: String? = null,
     onAuthDeepLinkConsumed: () -> Unit = {},
 ) {
-    val authRepository = remember { AuthRepositoryFactory.create() }
+    val appContext = LocalContext.current.applicationContext
+    val querySnapshotStore = remember(appContext) { DiskQuerySnapshotStore(appContext) }
+    val authRepository = remember(appContext, querySnapshotStore) {
+        AuthRepositoryFactory.create(
+            context = appContext,
+            onClearUserCaches = querySnapshotStore::clearUser,
+        )
+    }
     val authViewModel: com.ffocalors.sharedledger.ui.auth.AuthViewModel = viewModel(
         factory = com.ffocalors.sharedledger.ui.auth.AuthViewModel.Factory(authRepository),
     )
@@ -193,6 +202,7 @@ fun SharedLedgerApp(
                     currentUserDisplayName = authState.user.displayName,
                     currentUserEmail = authState.user.email,
                     currentUserAvatarStyle = authState.user.avatarStyle,
+                    querySnapshotStore = querySnapshotStore,
                     onSelectAvatarStyle = { styleId -> authRepository.updateAvatarStyle(styleId) },
                     onSignOut = authViewModel::signOut,
                     passwordChangeState = authUiState.passwordChange,
@@ -229,17 +239,15 @@ private fun AuthLoadingScreen(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun RefreshActivityOnResume(
+private fun RegisterBrowseRefresh(
     backStackEntry: NavBackStackEntry,
-    onResume: () -> Unit,
+    callbacks: MutableMap<String, () -> Unit>,
+    onRefresh: () -> Unit,
 ) {
-    DisposableEffect(backStackEntry) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) onResume()
-        }
-        backStackEntry.lifecycle.addObserver(observer)
-        if (backStackEntry.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) onResume()
-        onDispose { backStackEntry.lifecycle.removeObserver(observer) }
+    val latestRefresh by rememberUpdatedState(onRefresh)
+    DisposableEffect(backStackEntry, callbacks) {
+        callbacks[backStackEntry.id] = { latestRefresh() }
+        onDispose { callbacks.remove(backStackEntry.id) }
     }
 }
 
@@ -271,6 +279,7 @@ private fun AuthenticatedNavHost(
     currentUserDisplayName: String,
     currentUserEmail: String,
     currentUserAvatarStyle: String?,
+    querySnapshotStore: QuerySnapshotStore,
     onSelectAvatarStyle: suspend (String) -> com.ffocalors.sharedledger.data.auth.AuthResult,
     onSignOut: () -> Unit,
     passwordChangeState: PasswordChangeUiState,
@@ -281,13 +290,21 @@ private fun AuthenticatedNavHost(
     val haptics = rememberSharedLedgerHaptics()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val sessionQueryCache = remember(currentUserId) { SessionQueryCache() }
+    val sessionQueryCache = remember(currentUserId) {
+        SessionQueryCache(ttlMillis = SessionQueryCache.APP_QUERY_TTL_MILLIS)
+    }
     val exchangeRateRepository = remember(currentUserId) { ExchangeRateRepositoryFactory.create(context) }
     val networkAvailable = rememberNetworkAvailable(context)
+    val foregroundTracker = remember(currentUserId) { ForegroundRefreshTracker() }
+    val browseRefreshCallbacks = remember(currentUserId) { mutableMapOf<String, () -> Unit>() }
+    val attachmentDraftStore = remember(context) {
+        com.ffocalors.sharedledger.ui.attachment.DiskAttachmentDraftStore(context)
+    }
     DisposableEffect(sessionQueryCache) {
         onDispose { sessionQueryCache.clear() }
     }
     val currentBackStackEntry by navController.currentBackStackEntryAsState()
+    val latestCurrentBackStackEntry by rememberUpdatedState(currentBackStackEntry)
     val realtimeViewModel: ActivityRealtimeViewModel = viewModel(
         key = "realtime-$currentUserId",
     )
@@ -296,25 +313,13 @@ private fun AuthenticatedNavHost(
     androidx.compose.runtime.LaunchedEffect(currentActivityId) {
         realtimeViewModel.observeActivity(currentActivityId)
     }
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) realtimeViewModel.onForeground()
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            realtimeViewModel.onForeground()
-        }
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            realtimeViewModel.stop()
-        }
-    }
     val activityViewModel: ActivityViewModel = viewModel(
         key = "activity-$currentUserId",
         factory = ActivityViewModel.Factory(
             currentUserId = currentUserId,
             queryCache = sessionQueryCache,
             exchangeRateRepository = exchangeRateRepository,
+            snapshotStore = querySnapshotStore,
         ),
     )
     val financialRepository = remember(currentUserId) {
@@ -332,6 +337,7 @@ private fun AuthenticatedNavHost(
         factory = ExpenseViewModel.Factory(
             currentUserId = currentUserId,
             queryCache = sessionQueryCache,
+            snapshotStore = querySnapshotStore,
         ),
     )
     val homeState by activityViewModel.home.collectAsState()
@@ -341,16 +347,37 @@ private fun AuthenticatedNavHost(
     val viewModelJoinState by activityViewModel.join.collectAsState()
     var joinInviteCode by rememberSaveable { mutableStateOf("") }
     var selectedJoinParticipantId by rememberSaveable { mutableStateOf<String?>(null) }
-    androidx.compose.runtime.LaunchedEffect(currentUserId) { activityViewModel.refreshExchangeRates() }
-    DisposableEffect(lifecycleOwner, activityViewModel) {
+    androidx.compose.runtime.LaunchedEffect(currentUserId) {
+        activityViewModel.refreshExchangeRates(force = false)
+    }
+    DisposableEffect(lifecycleOwner, currentUserId) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) activityViewModel.refreshExchangeRates()
+            when (event) {
+                Lifecycle.Event.ON_STOP -> foregroundTracker.onBackgrounded()
+                Lifecycle.Event.ON_RESUME -> {
+                    val activeEntry = latestCurrentBackStackEntry ?: navController.currentBackStackEntry
+                    val onForm = isFormRoute(activeEntry?.destination?.route)
+                    val action = foregroundTracker.onResumed(isCurrentRouteForm = onForm)
+                    if (action.isReturnFromBackground) {
+                        realtimeViewModel.onForeground(forceRefreshDomains = action.shouldForceRealtimeDomains)
+                        if (action.shouldRefreshExchangeRates) {
+                            activityViewModel.refreshExchangeRates(force = false)
+                        }
+                        if (action.shouldRefreshBrowse) {
+                            activeEntry?.id?.let { entryId ->
+                                browseRefreshCallbacks[entryId]?.invoke()
+                            }
+                        }
+                    }
+                }
+                else -> Unit
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            activityViewModel.refreshExchangeRates()
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            realtimeViewModel.stop()
         }
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     fun requireParticipantBinding(activityId: String, action: () -> Unit) {
         val detail = activityViewModel.detail(activityId).value.detail
@@ -426,16 +453,23 @@ private fun AuthenticatedNavHost(
         },
     ) {
         composable(SharedLedgerRoutes.HOME) { backStackEntry ->
-            androidx.compose.runtime.LaunchedEffect(currentUserId) {
-                activityViewModel.resetJoin()
-                activityViewModel.loadHome()
+            val isActiveEntry = currentBackStackEntry?.id == backStackEntry.id
+            androidx.compose.runtime.LaunchedEffect(currentUserId, isActiveEntry) {
+                if (isActiveEntry) {
+                    activityViewModel.resetJoin()
+                    activityViewModel.loadHome()
+                }
             }
-            RefreshActivityOnResume(backStackEntry) { activityViewModel.loadHome() }
+            RegisterBrowseRefresh(backStackEntry, browseRefreshCallbacks) {
+                activityViewModel.refreshHome()
+            }
             HomeScreen(
                 activities = homeState.activities,
                 isLoading = homeState.isLoading,
+                isRefreshing = homeState.isRefreshing,
                 errorMessage = homeState.errorMessage,
                 onRetry = { activityViewModel.refreshHome() },
+                onRefresh = { activityViewModel.refreshHome() },
                 onActivityClick = { activity ->
                     val destination = when (activity.kind) {
                         ActivityKind.Large -> SharedLedgerRoutes.largeActivity(activity.activityId)
@@ -452,18 +486,15 @@ private fun AuthenticatedNavHost(
             )
         }
         composable(SharedLedgerRoutes.PERSONAL_INFO) { backStackEntry ->
-            androidx.compose.runtime.LaunchedEffect(currentUserId) {
-                val overviewCache = sessionQueryCache.read(
-                    QueryCacheKey<PersonalOverview>("activity-query:$currentUserId:overview"),
-                )
-                if (overviewCache.state != QueryCacheState.Fresh ||
-                    overviewCache.value == null ||
-                    personalOverviewState.overview == null
-                ) {
-                    activityViewModel.refreshPersonalOverview()
+            val isActiveEntry = currentBackStackEntry?.id == backStackEntry.id
+            androidx.compose.runtime.LaunchedEffect(currentUserId, isActiveEntry) {
+                if (isActiveEntry) {
+                    activityViewModel.loadPersonalOverview()
                 }
             }
-            RefreshActivityOnResume(backStackEntry) { activityViewModel.refreshPersonalOverview() }
+            RegisterBrowseRefresh(backStackEntry, browseRefreshCallbacks) {
+                activityViewModel.refreshPersonalOverview()
+            }
             PersonalInfoScreen(
                 displayName = currentUserDisplayName,
                 email = currentUserEmail,
@@ -562,11 +593,22 @@ private fun AuthenticatedNavHost(
             val expenseState by expenseViewModel.listState("activity:$activityId").collectAsState()
             val defaultLedgerUnitId = detailState.detail?.ledgerUnits?.firstOrNull { it.type.equals("default", true) || it.type.equals("root", true) }?.id
             val canWriteActivity = detailState.detail?.let { it.summary.archivedAt == null } == true
-            RefreshActivityOnResume(backStackEntry) {
-                if (activityId.isNotBlank()) {
+            val isActiveEntry = currentBackStackEntry?.id == backStackEntry.id
+            androidx.compose.runtime.LaunchedEffect(activityId, isActiveEntry) {
+                if (isActiveEntry && activityId.isNotBlank()) {
                     activityViewModel.loadDetail(activityId)
                     expenseViewModel.loadByActivity(
                         activityId,
+                        baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
+                    )
+                }
+            }
+            RegisterBrowseRefresh(backStackEntry, browseRefreshCallbacks) {
+                if (activityId.isNotBlank()) {
+                    activityViewModel.loadDetail(activityId, force = true)
+                    expenseViewModel.loadByActivity(
+                        activityId,
+                        force = true,
                         baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
                     )
                 }
@@ -604,6 +646,7 @@ private fun AuthenticatedNavHost(
             NormalActivityScreen(
                 activity = detailState.detail,
                 isLoading = detailState.isLoading,
+                isRefreshing = detailState.isRefreshing || expenseState.isRefreshing,
                 errorMessage = routeError ?: detailState.errorMessage,
                 expenses = expenseState.expenses,
                 totalBaseAmount = expenseState.totalBaseAmount,
@@ -618,6 +661,14 @@ private fun AuthenticatedNavHost(
                     )
                 },
                 onRetry = {
+                    activityViewModel.loadDetail(activityId, force = true)
+                    expenseViewModel.loadByActivity(
+                        activityId,
+                        force = true,
+                        baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
+                    )
+                },
+                onRefresh = {
                     activityViewModel.loadDetail(activityId, force = true)
                     expenseViewModel.loadByActivity(
                         activityId,
@@ -684,11 +735,22 @@ private fun AuthenticatedNavHost(
             val expenseState by expenseViewModel.listState("activity:$activityId").collectAsState()
             val defaultLedgerUnitId = detailState.detail?.ledgerUnits?.firstOrNull { it.type.equals("default", true) || it.type.equals("root", true) }?.id
             val canWriteActivity = detailState.detail?.let { it.summary.archivedAt == null } == true
-            RefreshActivityOnResume(backStackEntry) {
-                if (activityId.isNotBlank()) {
+            val isActiveEntry = currentBackStackEntry?.id == backStackEntry.id
+            androidx.compose.runtime.LaunchedEffect(activityId, isActiveEntry) {
+                if (isActiveEntry && activityId.isNotBlank()) {
                     activityViewModel.loadDetail(activityId)
                     expenseViewModel.loadByActivity(
                         activityId,
+                        baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
+                    )
+                }
+            }
+            RegisterBrowseRefresh(backStackEntry, browseRefreshCallbacks) {
+                if (activityId.isNotBlank()) {
+                    activityViewModel.loadDetail(activityId, force = true)
+                    expenseViewModel.loadByActivity(
+                        activityId,
+                        force = true,
                         baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
                     )
                 }
@@ -727,9 +789,19 @@ private fun AuthenticatedNavHost(
                 activity = detailState.detail,
                 ledgerUnitAmounts = expenseState.ledgerUnitTotals,
                 participantBound = expenseState.participantBound.takeIf { !expenseState.isLoading && expenseState.errorMessage == null },
-                isLoading = detailState.isLoading || expenseState.isLoading,
+                isLoading = (detailState.detail == null && detailState.isLoading) ||
+                    (expenseState.expenses.isEmpty() && detailState.detail == null && expenseState.isLoading),
+                isRefreshing = detailState.isRefreshing || expenseState.isRefreshing,
                 errorMessage = detailState.errorMessage ?: expenseState.errorMessage,
                 onRetry = {
+                    activityViewModel.loadDetail(activityId, force = true)
+                    expenseViewModel.loadByActivity(
+                        activityId,
+                        force = true,
+                        baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
+                    )
+                },
+                onRefresh = {
                     activityViewModel.loadDetail(activityId, force = true)
                     expenseViewModel.loadByActivity(
                         activityId,
@@ -878,15 +950,33 @@ private fun AuthenticatedNavHost(
                 },
                 onError = { attachmentMessage = it.message ?: "附件选择失败" },
             )
-            RefreshActivityOnResume(backStackEntry) {
-                if (activityId.isNotBlank()) {
+            val isActiveEntry = currentBackStackEntry?.id == backStackEntry.id
+            androidx.compose.runtime.LaunchedEffect(activityId, ledgerUnitId, isActiveEntry) {
+                if (isActiveEntry && activityId.isNotBlank()) {
                     activityViewModel.loadDetail(activityId)
                     expenseViewModel.loadByLedgerUnit(
                         activityId,
                         ledgerUnitId,
                         baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
                     )
-                    attachmentViewModel.loadLedgerUnit(activityId, ledgerUnitId)
+                    if (ledgerUnitId.isNotBlank()) {
+                        attachmentViewModel.loadLedgerUnit(activityId, ledgerUnitId)
+                    }
+                }
+            }
+            RegisterBrowseRefresh(backStackEntry, browseRefreshCallbacks) {
+                if (activityId.isNotBlank()) {
+                    activityViewModel.loadDetail(activityId, force = true)
+                    expenseViewModel.loadByLedgerUnit(
+                        activityId,
+                        ledgerUnitId,
+                        force = true,
+                        baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
+                    )
+                    if (ledgerUnitId.isNotBlank() && canReloadExternalAttachments(attachmentState)) {
+                        attachmentViewModel.invalidateLedgerUnitAttachments(activityId, ledgerUnitId)
+                        attachmentViewModel.loadLedgerUnit(activityId, ledgerUnitId)
+                    }
                 }
             }
             androidx.compose.runtime.LaunchedEffect(activityId, ledgerUnitId, detailState.detail?.summary?.baseCurrency) {
@@ -897,9 +987,6 @@ private fun AuthenticatedNavHost(
                         baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
                     )
                 }
-            }
-            androidx.compose.runtime.LaunchedEffect(activityId, ledgerUnitId) {
-                if (activityId.isNotBlank() && ledgerUnitId.isNotBlank()) attachmentViewModel.loadLedgerUnit(activityId, ledgerUnitId)
             }
             androidx.compose.runtime.LaunchedEffect(activityId, ledgerUnitId, realtimeState.revisions.attachment) {
                 if (realtimeState.revisions.attachment > 0L &&
@@ -949,6 +1036,7 @@ private fun AuthenticatedNavHost(
                 ledgerUnitId = ledgerUnitId,
                 activity = detailState.detail,
                 isLoading = detailState.isLoading,
+                isRefreshing = detailState.isRefreshing || expenseState.isRefreshing,
                 errorMessage = routeError ?: detailState.errorMessage,
                 expenses = expenseState.expenses,
                 totalBaseAmount = expenseState.totalBaseAmount,
@@ -971,6 +1059,19 @@ private fun AuthenticatedNavHost(
                         force = true,
                         baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
                     )
+                },
+                onRefresh = {
+                    activityViewModel.loadDetail(activityId, force = true)
+                    expenseViewModel.loadByLedgerUnit(
+                        activityId,
+                        ledgerUnitId,
+                        force = true,
+                        baseCurrency = detailState.detail?.summary?.baseCurrency ?: "CNY",
+                    )
+                    if (activityId.isNotBlank() && ledgerUnitId.isNotBlank() && canReloadExternalAttachments(attachmentState)) {
+                        attachmentViewModel.invalidateLedgerUnitAttachments(activityId, ledgerUnitId)
+                        attachmentViewModel.loadLedgerUnit(activityId, ledgerUnitId)
+                    }
                 },
                 onBack = { navController.navigateUp() },
                 onTransfer = if (activityWritable) { {
@@ -1089,9 +1190,16 @@ private fun AuthenticatedNavHost(
                 state
             }
             val formState by expenseViewModel.form.collectAsState()
+            val draftAttachmentKey = rememberSaveable(activityId, expenseId, routeMode.value) {
+                java.util.UUID.randomUUID().toString()
+            }
             val attachmentViewModel: AttachmentViewModel = viewModel(
-                key = "attachments-expense-form-$activityId-${expenseId ?: "new"}",
-                factory = AttachmentViewModel.Factory(queryCache = sessionQueryCache),
+                key = "attachments-expense-form-$activityId-${expenseId ?: "new"}-$draftAttachmentKey",
+                factory = AttachmentViewModel.Factory(
+                    queryCache = sessionQueryCache,
+                    draftStore = attachmentDraftStore,
+                    draftKey = draftAttachmentKey,
+                ),
             )
             val attachmentState by attachmentViewModel.uiState.collectAsState()
             val attachmentScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -1121,9 +1229,25 @@ private fun AuthenticatedNavHost(
             }
             val activityDetail = activityState.detail
             val activityWritable = isActivityWritable(activityDetail)
+            var lastResolvedLedgerUnitId by rememberSaveable(activityId, expenseId, routeMode.value) {
+                mutableStateOf<String?>(null)
+            }
             val resolvedLedgerUnitId = routeLedgerUnitId
                 ?: detailExpenseState.detail?.ledgerUnit?.id
                 ?: activityDetail?.ledgerUnits?.firstOrNull { it.type.equals("default", true) || it.type.equals("root", true) }?.id
+                ?: lastResolvedLedgerUnitId
+            if (resolvedLedgerUnitId != null && lastResolvedLedgerUnitId != resolvedLedgerUnitId) {
+                lastResolvedLedgerUnitId = resolvedLedgerUnitId
+            }
+            var expenseFormMounted by rememberSaveable(activityId, expenseId, routeMode.value) {
+                mutableStateOf(false)
+            }
+            val formDataReady = resolvedLedgerUnitId != null &&
+                activityDetail != null &&
+                (expenseId == null || detailExpenseState.detail != null)
+            if (formDataReady && activityWritable) {
+                expenseFormMounted = true
+            }
             val resolvedLedgerUnit = resolvedLedgerUnitId?.let { targetId ->
                 activityDetail?.let { detail ->
                     (detail.ledgerUnits + detail.deletedLedgerUnits).firstOrNull { it.id == targetId }
@@ -1183,13 +1307,14 @@ private fun AuthenticatedNavHost(
                     is com.ffocalors.sharedledger.ui.attachment.AttachmentBatchResult.Failed -> attachmentMessage = result.message
                 }
             }
-            if (activityState.errorMessage != null || detailExpenseState.errorMessage != null) {
+            if (!expenseFormMounted && (activityState.errorMessage != null || detailExpenseState.errorMessage != null)) {
                 ExpenseRouteStatus(activityState.errorMessage ?: detailExpenseState.errorMessage ?: "账单加载失败", onBack = { navController.navigateUp() })
-            } else if (activityState.isLoading || resolvedLedgerUnitId == null || (expenseId != null && detailExpenseState.isLoading)) {
+            } else if (!expenseFormMounted && (activityState.isLoading || resolvedLedgerUnitId == null || (expenseId != null && detailExpenseState.isLoading))) {
                 ExpenseRouteStatus("正在加载账单表单…", onBack = { navController.navigateUp() })
-            } else if (!isActivityWritable(activityDetail)) {
+            } else if (!expenseFormMounted && !isActivityWritable(activityDetail)) {
                 ExpenseRouteStatus("活动已归档或状态不可用，当前为只读状态，不能新增、修改或退款账单。", onBack = { navController.navigateUp() })
             } else {
+                val safeLedgerUnitId = resolvedLedgerUnitId.orEmpty()
                 val formMode = when (routeMode) {
                     ExpenseFormRouteMode.EDIT -> ExpenseFormMode.Edit
                     ExpenseFormRouteMode.REFUND -> ExpenseFormMode.Refund
@@ -1197,8 +1322,13 @@ private fun AuthenticatedNavHost(
                 }
                 val presentationOnly = formMode == ExpenseFormMode.Edit &&
                     detailExpenseState.detail?.expense?.financialLocked == true
+                val readOnlyBannerMessage = if (activityDetail != null && !isActivityWritable(activityDetail)) {
+                    "活动已归档或状态不可用，当前为只读状态，不能新增、修改或退款账单。"
+                } else {
+                    null
+                }
                 NewExpenseScreen(
-                    ledgerUnitId = resolvedLedgerUnitId,
+                    ledgerUnitId = safeLedgerUnitId,
                     participants = participants,
                     participantScopeReady = participantScopeReady,
                     baseCurrency = expenseBaseCurrency,
@@ -1217,13 +1347,18 @@ private fun AuthenticatedNavHost(
                     initialDraft = detailExpenseState.detail?.toFormDraft(formMode),
                     attachments = attachmentState.toNewExpenseUiState { item -> canDeleteAttachment(item, activityDetail, currentUserId) },
                     isSubmitting = formState.isSubmitting || attachmentState.isLoading || attachmentState.isWriting,
-                    errorMessage = formState.errorMessage ?: attachmentMessage ?: attachmentState.errorMessage,
+                    errorMessage = formState.errorMessage
+                        ?: attachmentMessage
+                        ?: attachmentState.errorMessage
+                        ?: activityState.errorMessage
+                        ?: detailExpenseState.errorMessage,
+                    readOnlyBannerMessage = readOnlyBannerMessage,
                     onBack = { navController.navigateUp() },
                     onRefreshConfirmation = if (formState.writeState == com.ffocalors.sharedledger.data.expense.ExpenseWriteState.UNKNOWN) {
                         {
                             expenseViewModel.recoverFromUnknownWrite(
                                 activityId = activityId,
-                                ledgerUnitId = resolvedLedgerUnitId,
+                                ledgerUnitId = safeLedgerUnitId,
                                 expenseId = persistedExpenseId ?: expenseId,
                                 onConfirmed = { navController.navigateUp() },
                             )
@@ -1312,15 +1447,15 @@ private fun AuthenticatedNavHost(
             )
             val transferState by transferViewModel.uiState.collectAsState()
             val activityDetailState by activityViewModel.detail(activityId).collectAsState()
+            val detailLoaded = activityDetailState.detail != null
             val transferWritesEnabled = activityId.isNotBlank() &&
-                !activityDetailState.isLoading &&
-                activityDetailState.errorMessage == null &&
+                detailLoaded &&
                 canPerformFinancialAction(activityDetailState.detail, currentUserId)
             val transferRouteError = when {
                 activityId.isBlank() -> "活动路由参数缺失"
-                activityDetailState.isLoading -> "正在验证活动权限…"
-                activityDetailState.errorMessage != null -> activityDetailState.errorMessage
-                !transferWritesEnabled -> "活动已归档、已移除成员，或当前成员无权执行资金操作"
+                !detailLoaded && activityDetailState.isLoading -> "正在验证活动权限…"
+                !detailLoaded && activityDetailState.errorMessage != null -> activityDetailState.errorMessage
+                detailLoaded && !transferWritesEnabled -> "活动已归档、已移除成员，或当前成员无权执行资金操作"
                 else -> null
             }
             androidx.compose.runtime.LaunchedEffect(activityId) {
@@ -1331,7 +1466,6 @@ private fun AuthenticatedNavHost(
                     realtimeState.revisions.activityIdentity > 0L
                 ) {
                     transferViewModel.invalidateActivity(activityId)
-                    activityViewModel.loadDetail(activityId, force = true)
                 }
             }
             androidx.compose.runtime.LaunchedEffect(activityId, mode) {
@@ -1339,18 +1473,13 @@ private fun AuthenticatedNavHost(
                     transferViewModel.load(
                         activityId,
                         if (mode == TransferMode.RECEIVE) SettlementDirection.RECEIVE else SettlementDirection.TRANSFER,
-                        force = true,
+                        force = false,
                     )
                 }
             }
             androidx.compose.runtime.LaunchedEffect(activityId, mode, realtimeState.revisions.financial) {
                 if (realtimeState.revisions.financial > 0L && realtimeState.activeActivityId == activityId) {
                     transferViewModel.invalidateActivity(activityId)
-                    transferViewModel.load(
-                        activityId,
-                        if (mode == TransferMode.RECEIVE) SettlementDirection.RECEIVE else SettlementDirection.TRANSFER,
-                        force = true,
-                    )
                 }
             }
             TransferScreen(
@@ -1406,12 +1535,16 @@ private fun AuthenticatedNavHost(
                 val ledgerUnitId = backStackEntry.arguments?.getString("ledgerUnitId")
                 val activityDetailState by activityViewModel.detail(activityId).collectAsState()
                 val prepaymentEnabled = activityDetailState.detail?.summary?.type == ActivityType.Large
-                androidx.compose.runtime.LaunchedEffect(activityId) {
-                    activityViewModel.loadDetail(activityId)
+                val isActiveEntry = currentBackStackEntry?.id == backStackEntry.id
+                androidx.compose.runtime.LaunchedEffect(activityId, isActiveEntry) {
+                    if (isActiveEntry) {
+                        activityViewModel.loadDetail(activityId)
+                        financialReadViewModel.loadRecords(activityId)
+                    }
                 }
-                RefreshActivityOnResume(backStackEntry) {
-                    activityViewModel.loadDetail(activityId)
-                    financialReadViewModel.loadRecords(activityId)
+                RegisterBrowseRefresh(backStackEntry, browseRefreshCallbacks) {
+                    activityViewModel.loadDetail(activityId, force = true)
+                    financialReadViewModel.loadRecords(activityId, force = true)
                 }
                 androidx.compose.runtime.LaunchedEffect(
                     activityId,
@@ -1610,13 +1743,6 @@ private fun AuthenticatedNavHost(
                     attachmentViewModel.loadExpense(activityIdForDetail, attachmentLedgerUnitId, expenseId)
                 }
             }
-            androidx.compose.runtime.LaunchedEffect(expenseId) { expenseViewModel.loadDetail(expenseId) }
-            androidx.compose.runtime.LaunchedEffect(expenseId, activityIdForDetail, attachmentLedgerUnitId) {
-                if (activityIdForDetail.isNotBlank()) {
-                    activityViewModel.loadDetail(activityIdForDetail)
-                    if (attachmentLedgerUnitId.isNotBlank()) attachmentViewModel.loadExpense(activityIdForDetail, attachmentLedgerUnitId, expenseId)
-                }
-            }
             androidx.compose.runtime.LaunchedEffect(expenseId, realtimeState.revisions.expense, realtimeState.revisions.financial) {
                 if (realtimeState.activeActivityId == activityIdForDetail &&
                     (realtimeState.revisions.expense > 0L || realtimeState.revisions.financial > 0L)
@@ -1642,10 +1768,23 @@ private fun AuthenticatedNavHost(
                     attachmentViewModel.loadExpense(activityIdForDetail, attachmentLedgerUnitId, expenseId)
                 }
             }
-            RefreshActivityOnResume(backStackEntry) {
-                expenseViewModel.loadDetail(expenseId)
-                if (activityIdForDetail.isNotBlank()) activityViewModel.loadDetail(activityIdForDetail)
-                if (activityIdForDetail.isNotBlank() && attachmentLedgerUnitId.isNotBlank()) {
+            val isActiveEntry = currentBackStackEntry?.id == backStackEntry.id
+            androidx.compose.runtime.LaunchedEffect(expenseId, activityIdForDetail, attachmentLedgerUnitId, isActiveEntry) {
+                if (isActiveEntry) {
+                    expenseViewModel.loadDetail(expenseId)
+                    if (activityIdForDetail.isNotBlank()) activityViewModel.loadDetail(activityIdForDetail)
+                    if (activityIdForDetail.isNotBlank() && attachmentLedgerUnitId.isNotBlank()) {
+                        attachmentViewModel.loadExpense(activityIdForDetail, attachmentLedgerUnitId, expenseId)
+                    }
+                }
+            }
+            RegisterBrowseRefresh(backStackEntry, browseRefreshCallbacks) {
+                expenseViewModel.loadDetail(expenseId, force = true)
+                if (activityIdForDetail.isNotBlank()) activityViewModel.loadDetail(activityIdForDetail, force = true)
+                if (activityIdForDetail.isNotBlank() && attachmentLedgerUnitId.isNotBlank() &&
+                    canReloadExternalAttachments(attachmentState)
+                ) {
+                    attachmentViewModel.invalidateExpenseAttachments(activityIdForDetail, expenseId)
                     attachmentViewModel.loadExpense(activityIdForDetail, attachmentLedgerUnitId, expenseId)
                 }
             }
@@ -1808,40 +1947,45 @@ private fun AuthenticatedNavHost(
                     actionError = null
                 }
             }
-            RefreshActivityOnResume(backStackEntry) {
-                if (activityId.isNotBlank()) activityViewModel.loadDetail(activityId, force = true)
-                if (activityId.isNotBlank() && isLargeActivity) financialReadViewModel.loadContext(activityId)
+            var prepaymentFormMounted by rememberSaveable(activityId, mode.name) {
+                mutableStateOf(false)
             }
+            if (contextState.data != null && isLargeActivity && financialWritesEnabled) {
+                prepaymentFormMounted = true
+            }
+            // 预存表单页不在切后台返回或 Realtime 推送时强刷覆盖界面，仅作废后台缓存
             androidx.compose.runtime.LaunchedEffect(activityId, isLargeActivity, realtimeState.revisions.financial) {
                 if (isLargeActivity && realtimeState.activeActivityId == activityId && realtimeState.revisions.financial > 0L) {
                     financialReadViewModel.invalidateActivity(activityId)
-                    financialReadViewModel.loadContext(activityId, force = true)
                 }
             }
-            androidx.compose.runtime.LaunchedEffect(activityId, realtimeState.revisions.activityIdentity) {
-                if (realtimeState.activeActivityId == activityId && realtimeState.revisions.activityIdentity > 0L) {
-                    activityViewModel.loadDetail(activityId, force = true)
-                }
-            }
-            if (activityId.isBlank()) {
+            if (!prepaymentFormMounted && activityId.isBlank()) {
                 ExpenseRouteStatus("活动路由参数缺失", onBack = { navController.navigateUp() })
-            } else if (activityDetailState.isLoading) {
+            } else if (!prepaymentFormMounted && activityDetailState.isLoading) {
                 ExpenseRouteStatus("正在验证活动权限…", onBack = { navController.navigateUp() })
-            } else if (activityDetailState.errorMessage != null) {
+            } else if (!prepaymentFormMounted && activityDetailState.errorMessage != null) {
                 ExpenseRouteStatus(activityDetailState.errorMessage ?: "活动详情加载失败", onBack = { navController.navigateUp() })
-            } else if (activityDetailState.detail == null) {
+            } else if (!prepaymentFormMounted && activityDetailState.detail == null) {
                 ExpenseRouteStatus("正在验证活动权限…", onBack = { navController.navigateUp() })
-            } else if (!isLargeActivity) {
+            } else if (!prepaymentFormMounted && !isLargeActivity) {
                 ExpenseRouteStatus("普通活动不支持预存", onBack = { navController.navigateUp() })
-            } else if (!financialWritesEnabled) {
+            } else if (!prepaymentFormMounted && !financialWritesEnabled) {
                 ExpenseRouteStatus("活动已归档或当前成员无权执行预存操作", onBack = { navController.navigateUp() })
             } else {
+                val readOnlyError = if (activityDetailState.detail != null && (!isLargeActivity || !financialWritesEnabled)) {
+                    "活动已归档或当前成员无权执行预存操作"
+                } else {
+                    null
+                }
                 PrepaymentScreen(
                     mode = mode,
                     context = contextState.data,
                     isLoading = contextState.isLoading,
                     isSubmitting = submitting,
-                    errorMessage = actionError ?: contextState.errorMessage,
+                    errorMessage = actionError
+                        ?: readOnlyError
+                        ?: contextState.errorMessage
+                        ?: activityDetailState.errorMessage,
                     onRetry = { financialReadViewModel.loadContext(activityId, force = true) },
                     onBack = { navController.navigateUp() },
                     preview = prepaymentPreview,
@@ -1952,15 +2096,17 @@ private fun AuthenticatedNavHost(
             var submitting by remember(activityId) { mutableStateOf(false) }
             var actionError by remember(activityId) { mutableStateOf<String?>(null) }
             val scope = androidx.compose.runtime.rememberCoroutineScope()
-            androidx.compose.runtime.LaunchedEffect(activityId) {
-                if (activityId.isNotBlank()) {
+            val isActiveEntry = currentBackStackEntry?.id == backStackEntry.id
+            androidx.compose.runtime.LaunchedEffect(activityId, isActiveEntry) {
+                if (isActiveEntry && activityId.isNotBlank()) {
                     activityViewModel.loadDetail(activityId)
                     financialReadViewModel.loadSettlementPreview(activityId, latestSettlementMode)
                 }
             }
-            RefreshActivityOnResume(backStackEntry) {
+            RegisterBrowseRefresh(backStackEntry, browseRefreshCallbacks) {
                 if (activityId.isNotBlank()) {
-                    financialReadViewModel.loadSettlementPreview(activityId, latestSettlementMode)
+                    activityViewModel.loadDetail(activityId, force = true)
+                    financialReadViewModel.loadSettlementPreview(activityId, latestSettlementMode, force = true)
                 }
             }
             androidx.compose.runtime.LaunchedEffect(activityId, realtimeState.revisions.financial) {

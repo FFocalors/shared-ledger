@@ -5,13 +5,14 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.ffocalors.sharedledger.data.attachment.AttachmentCameraCapture
@@ -54,9 +55,14 @@ fun rememberAttachmentInputController(
     val cameraFileManager = remember(context) { AttachmentCameraFileManager(context) }
     val latestOnUrisSelected by rememberUpdatedState(onUrisSelected)
     val latestOnError by rememberUpdatedState(onError)
-    var isSourceChooserVisible by remember { mutableStateOf(false) }
+    var isSourceChooserVisible by rememberSaveable { mutableStateOf(false) }
+    var pendingCameraFilename by rememberSaveable { mutableStateOf<String?>(null) }
     val cameraCaptureState = remember { mutableStateOf<AttachmentCameraCapture?>(null) }
     var cameraCapture by cameraCaptureState
+
+    LaunchedEffect(cameraFileManager) {
+        cameraFileManager.cleanupStaleCaptures()
+    }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = remember(remainingSlots) {
@@ -82,7 +88,12 @@ fun rememberAttachmentInputController(
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture(),
     ) { success ->
-        val capture = cameraCapture ?: return@rememberLauncherForActivityResult
+        val capture = cameraCapture
+            ?: pendingCameraFilename?.let(cameraFileManager::restoreCapture)
+            ?: run {
+                pendingCameraFilename = null
+                return@rememberLauncherForActivityResult
+            }
         scope.launch {
             try {
                 if (success) {
@@ -101,13 +112,8 @@ fun rememberAttachmentInputController(
             } finally {
                 cameraFileManager.cleanup(capture)
                 cameraCapture = null
+                pendingCameraFilename = null
             }
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            cameraCaptureState.value?.cleanup()
         }
     }
 
@@ -138,9 +144,11 @@ fun rememberAttachmentInputController(
         runCatching { cameraFileManager.createCapture() }
             .onSuccess { capture ->
                 cameraCapture = capture
+                pendingCameraFilename = capture.displayName
                 runCatching { cameraLauncher.launch(capture.uri) }
                     .onFailure {
                         cameraCapture = null
+                        pendingCameraFilename = null
                         cameraFileManager.cleanup(capture)
                         latestOnError(it)
                     }

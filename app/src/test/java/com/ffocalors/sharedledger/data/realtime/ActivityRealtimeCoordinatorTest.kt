@@ -178,6 +178,33 @@ class ActivityRealtimeCoordinatorTest {
         coordinator.stop()
     }
 
+    @Test
+    fun nonForcedForegroundSkipsDomainRefreshesWhileConnectedAndOnlyRecoversDisconnected() = runTest(dispatcher) {
+        val source = FakeRealtimeSource()
+        val refreshed = mutableListOf<ActivityRealtimeDomain>()
+        val coordinator = ActivityRealtimeCoordinator(this, source, { _, domain ->
+            refreshed += domain
+            Result.success(Unit)
+        })
+        coordinator.start("activity-1")
+        source.callbacks.single().connection(ActivityRealtimeConnectionState.Connected)
+
+        coordinator.onForeground(forceRefreshDomains = false)
+        advanceTimeBy(250)
+        runCurrent()
+        assertTrue(refreshed.isEmpty())
+        assertEquals(0, source.refreshScopeCalls)
+        assertEquals(1, source.callbacks.size)
+
+        source.callbacks.single().connection(ActivityRealtimeConnectionState.Failed)
+        coordinator.onForeground(forceRefreshDomains = false)
+        advanceTimeBy(250)
+        runCurrent()
+        assertTrue(refreshed.isEmpty())
+        assertEquals(2, source.callbacks.size)
+        coordinator.stop()
+    }
+
     private class FakeRealtimeSource : ActivityRealtimeSource {
         data class Callback(
             val activityId: String,

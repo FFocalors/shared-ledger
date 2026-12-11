@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,11 +85,11 @@ fun PrepaymentScreen(
     preview: PrepaymentPreview? = null,
     onPreviewRequested: ((ownerId: String, custodianId: String, amount: BigDecimal, currency: String, onBehalfOfParticipantId: String?) -> Unit)? = null,
 ) {
-    var selectedId by remember(context, mode) { mutableStateOf<String?>(null) }
-    var selectedOwnerId by remember(context, mode) {
+    var selectedId by rememberSaveable(mode) { mutableStateOf<String?>(null) }
+    var selectedOwnerId by rememberSaveable(mode) {
         mutableStateOf(context?.currentParticipantId ?: context?.participants?.firstOrNull()?.participantId)
     }
-    var selectedCustodianId by remember(context, mode) {
+    var selectedCustodianId by rememberSaveable(mode) {
         mutableStateOf(
             context?.let { value ->
                 value.participants
@@ -97,12 +98,12 @@ fun PrepaymentScreen(
             },
         )
     }
-    var selectedCurrency by remember(context, mode) {
+    var selectedCurrency by rememberSaveable(mode) {
         mutableStateOf(context?.baseCurrency?.trim()?.uppercase() ?: context?.currency?.trim()?.uppercase() ?: "CNY")
     }
-    var showCurrencyMenu by remember(context, mode) { mutableStateOf(false) }
-    var amountText by remember(context, mode) { mutableStateOf("") }
-    var selectedOnBehalfId by remember(context, mode) { mutableStateOf<String?>(null) }
+    var showCurrencyMenu by rememberSaveable(mode) { mutableStateOf(false) }
+    var amountText by rememberSaveable(mode) { mutableStateOf("") }
+    var selectedOnBehalfId by rememberSaveable(mode) { mutableStateOf<String?>(null) }
     val keypad = remember { NumericKeypadState() }
     val focusManager = LocalFocusManager.current
     val currentId = context?.currentParticipantId
@@ -112,7 +113,8 @@ fun PrepaymentScreen(
         } else listOf(context?.currency?.trim()?.uppercase() ?: "CNY")
     }
     LaunchedEffect(context?.activityId, context?.participants, context?.multiCurrencyEnabled, supportedCurrencies) {
-        val participantIds = context?.participants.orEmpty().map { it.participantId }
+        val loadedContext = context ?: return@LaunchedEffect
+        val participantIds = loadedContext.participants.map { it.participantId }
         if (selectedOwnerId == null || participantIds.none { it == selectedOwnerId }) {
             selectedOwnerId = currentId ?: participantIds.firstOrNull()
         }
@@ -123,10 +125,10 @@ fun PrepaymentScreen(
         ) {
             selectedCustodianId = participantIds.firstOrNull { it != selectedOwnerId }
         }
-        if (context?.multiCurrencyEnabled != true || selectedCurrency !in supportedCurrencies) {
-            selectedCurrency = context?.baseCurrency?.trim()?.uppercase()
-                ?: context?.currency?.trim()?.uppercase()
-                ?: "CNY"
+        if (!loadedContext.multiCurrencyEnabled || selectedCurrency !in supportedCurrencies) {
+            selectedCurrency = loadedContext.baseCurrency.trim().uppercase()
+                .ifBlank { loadedContext.currency.trim().uppercase() }
+                .ifBlank { "CNY" }
             showCurrencyMenu = false
         }
     }

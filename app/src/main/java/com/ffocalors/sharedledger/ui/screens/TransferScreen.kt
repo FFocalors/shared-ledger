@@ -201,7 +201,13 @@ fun TransferScreen(
     var selectedOnBehalfId by rememberSaveable(mode) { mutableStateOf<String?>(null) }
     var candidateScope by rememberSaveable(mode) { mutableStateOf(TransferCandidateScope.PERSONAL) }
     var allocationMode by rememberSaveable(mode) { mutableStateOf(SettlementAllocationMode.FIFO) }
-    var selectedExpenseIds by remember(mode) { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedExpenseIds by rememberSaveable(
+        mode,
+        stateSaver = androidx.compose.runtime.saveable.listSaver(
+            save = { it.toList() },
+            restore = { it.toSet() },
+        ),
+    ) { mutableStateOf<Set<String>>(emptySet()) }
     val keypad = remember { NumericKeypadState() }
     val focusManager = LocalFocusManager.current
     val haptics = rememberSharedLedgerHaptics()

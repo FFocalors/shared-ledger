@@ -1,11 +1,13 @@
 package com.ffocalors.sharedledger.data.auth
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import com.ffocalors.sharedledger.data.supabase.SupabaseClientProvider
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.auth.handleDeeplinks
+import io.github.jan.supabase.auth.status.RefreshFailureCause
 import io.github.jan.supabase.auth.status.SessionStatus
 import io.github.jan.supabase.auth.providers.builtin.Email
 import io.github.jan.supabase.postgrest.from
@@ -35,8 +37,15 @@ private data class ProfileDto(
 class SupabaseAuthRepository(
     private val client: SupabaseClient,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val snapshotStore: AuthUserSnapshotStore? = null,
+    private val onClearUserCaches: ((String) -> Unit)? = null,
 ) : AuthRepository {
-    private val mutableAuthState = MutableStateFlow<AuthState>(AuthState.Loading)
+    private val initialSnapshotUser = snapshotStore?.read()
+    private val mutableAuthState = MutableStateFlow<AuthState>(
+        initialSnapshotUser?.let(AuthState::Authenticated) ?: AuthState.Loading,
+    )
+    @Volatile
+    private var lastKnownUserId: String? = initialSnapshotUser?.id
     private val sessionEpoch = AtomicLong(0L)
     private val observerLock = Any()
     private var sessionObserverStarted = false
@@ -57,21 +66,29 @@ class SupabaseAuthRepository(
                 client.auth.sessionStatus.collect { status ->
                     when (status) {
                         SessionStatus.Initializing -> {
-                            sessionEpoch.incrementAndGet()
-                            mutableAuthState.value = AuthState.Loading
+                            // 已有已登录快照或当前已登录时，绝不回退到 Loading 卸载主导航栈
+                            if (mutableAuthState.value !is AuthState.Authenticated) {
+                                sessionEpoch.incrementAndGet()
+                                mutableAuthState.value = AuthState.Loading
+                            }
                         }
                         is SessionStatus.Authenticated -> {
                             val epoch = sessionEpoch.incrementAndGet()
                             publishCurrentUser(epoch)
                         }
                         is SessionStatus.RefreshFailure -> {
-                            // A failed refresh means the session can no longer authorize
-                            // requests. Publish an unauthenticated state so AuthGate can
-                            // dispose all user-scoped view models and realtime subscriptions.
-                            sessionEpoch.incrementAndGet()
-                            mutableAuthState.value = AuthState.Unauthenticated
+                            if (status.cause is RefreshFailureCause.NetworkError &&
+                                mutableAuthState.value is AuthState.Authenticated
+                            ) {
+                                // 断网导致的令牌刷新暂失败时保留乐观登录态，避免切出应用重进被迫退出
+                            } else {
+                                clearAuthenticatedSnapshot()
+                                sessionEpoch.incrementAndGet()
+                                mutableAuthState.value = AuthState.Unauthenticated
+                            }
                         }
                         is SessionStatus.NotAuthenticated -> {
+                            clearAuthenticatedSnapshot()
                             sessionEpoch.incrementAndGet()
                             mutableAuthState.value = AuthState.Unauthenticated
                         }
@@ -84,14 +101,24 @@ class SupabaseAuthRepository(
             when (val initialStatus = client.auth.sessionStatus.first { it !is SessionStatus.Initializing }) {
                 is SessionStatus.Authenticated -> {
                     if (client.auth.currentSessionOrNull() == null) {
+                        clearAuthenticatedSnapshot()
                         sessionEpoch.incrementAndGet()
                         mutableAuthState.value = AuthState.Unauthenticated
                     } else {
                         publishCurrentUser(sessionEpoch.incrementAndGet())
                     }
                 }
-                is SessionStatus.NotAuthenticated,
                 is SessionStatus.RefreshFailure -> {
+                    if (!(initialStatus.cause is RefreshFailureCause.NetworkError &&
+                            mutableAuthState.value is AuthState.Authenticated)
+                    ) {
+                        clearAuthenticatedSnapshot()
+                        sessionEpoch.incrementAndGet()
+                        mutableAuthState.value = AuthState.Unauthenticated
+                    }
+                }
+                is SessionStatus.NotAuthenticated -> {
+                    clearAuthenticatedSnapshot()
                     sessionEpoch.incrementAndGet()
                     mutableAuthState.value = AuthState.Unauthenticated
                 }
@@ -99,9 +126,10 @@ class SupabaseAuthRepository(
             }
         } catch (error: Throwable) {
             if (isSessionInvalid(error)) {
+                clearAuthenticatedSnapshot()
                 sessionEpoch.incrementAndGet()
                 mutableAuthState.value = AuthState.Unauthenticated
-            } else {
+            } else if (mutableAuthState.value !is AuthState.Authenticated) {
                 mutableAuthState.value = AuthState.Error(AuthErrorMapper.toUserMessage(error))
             }
         }
@@ -136,6 +164,7 @@ class SupabaseAuthRepository(
     override suspend fun signOut(): AuthResult = runAuthRequest {
         // Invalidate any profile lookup that is still completing for the old account.
         sessionEpoch.incrementAndGet()
+        clearAuthenticatedSnapshot()
         client.auth.signOut()
         mutableAuthState.value = AuthState.Unauthenticated
         AuthResult.Success
@@ -170,7 +199,9 @@ class SupabaseAuthRepository(
         }
         val current = mutableAuthState.value
         if (current is AuthState.Authenticated) {
-            mutableAuthState.value = AuthState.Authenticated(current.user.copy(avatarStyle = styleId))
+            val updated = current.user.copy(avatarStyle = styleId)
+            snapshotStore?.write(updated)
+            mutableAuthState.value = AuthState.Authenticated(updated)
         }
         AuthResult.Success
     } catch (error: Throwable) {
@@ -218,6 +249,7 @@ class SupabaseAuthRepository(
         val user = session?.user
         if (user == null) {
             if (sessionEpoch.get() == expectedEpoch) {
+                clearAuthenticatedSnapshot()
                 mutableAuthState.value = AuthState.Unauthenticated
             }
             return
@@ -232,14 +264,30 @@ class SupabaseAuthRepository(
         if (sessionEpoch.get() != expectedEpoch ||
             client.auth.currentSessionOrNull()?.user?.id != user.id
         ) return
-        mutableAuthState.value = AuthState.Authenticated(
-            AuthUser(
-                id = user.id,
-                email = user.email.orEmpty(),
-                displayName = profile?.displayName?.takeIf(String::isNotBlank) ?: user.email.orEmpty(),
-                avatarStyle = profile?.avatarStyle,
-            ),
+        val existingSameUser = (mutableAuthState.value as? AuthState.Authenticated)
+            ?.user
+            ?.takeIf { it.id == user.id }
+        val resolvedUser = AuthUser(
+            id = user.id,
+            email = user.email.orEmpty(),
+            displayName = profile?.displayName?.takeIf(String::isNotBlank)
+                ?: existingSameUser?.displayName?.takeIf(String::isNotBlank)
+                ?: user.email.orEmpty(),
+            avatarStyle = profile?.avatarStyle ?: existingSameUser?.avatarStyle,
         )
+        lastKnownUserId = resolvedUser.id
+        snapshotStore?.write(resolvedUser)
+        mutableAuthState.value = AuthState.Authenticated(resolvedUser)
+    }
+
+    private fun clearAuthenticatedSnapshot() {
+        val userIdToClear = (mutableAuthState.value as? AuthState.Authenticated)?.user?.id
+            ?: lastKnownUserId
+        lastKnownUserId = null
+        snapshotStore?.clear()
+        if (!userIdToClear.isNullOrBlank()) {
+            runCatching { onClearUserCaches?.invoke(userIdToClear) }
+        }
     }
 
     private suspend fun runAuthRequest(block: suspend () -> AuthResult): AuthResult = try {
@@ -277,6 +325,14 @@ class UnavailableAuthRepository(
 }
 
 object AuthRepositoryFactory {
-    fun create(): AuthRepository = SupabaseClientProvider.createOrNull()?.let(::SupabaseAuthRepository)
-        ?: UnavailableAuthRepository()
+    fun create(
+        context: Context? = null,
+        onClearUserCaches: ((String) -> Unit)? = null,
+    ): AuthRepository = SupabaseClientProvider.createOrNull()?.let { client ->
+        SupabaseAuthRepository(
+            client = client,
+            snapshotStore = context?.let(::PreferencesAuthUserSnapshotStore),
+            onClearUserCaches = onClearUserCaches,
+        )
+    } ?: UnavailableAuthRepository()
 }

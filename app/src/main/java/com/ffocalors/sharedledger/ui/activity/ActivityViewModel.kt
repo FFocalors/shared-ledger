@@ -40,13 +40,18 @@ import com.ffocalors.sharedledger.ui.profile.PersonalOverviewUiState
 import com.ffocalors.sharedledger.ui.profile.mapPersonalOverview
 import com.ffocalors.sharedledger.ui.cache.QueryCacheKey
 import com.ffocalors.sharedledger.ui.cache.QueryCacheState
+import com.ffocalors.sharedledger.ui.cache.QuerySnapshotStore
 import com.ffocalors.sharedledger.ui.cache.SessionQueryCache
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.math.BigDecimal
 
 data class ActivityHomeUiState(
     val isLoading: Boolean = true,
@@ -68,6 +73,8 @@ class ActivityViewModel(
     private val participantExpenseShareRepository: ParticipantExpenseShareRepository = ParticipantExpenseShareRepositoryFactory.create(),
     private val queryCache: SessionQueryCache = SessionQueryCache(),
     private val exchangeRateRepository: ExchangeRateRepository? = null,
+    private val snapshotStore: QuerySnapshotStore? = null,
+    private val snapshotDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
     private val _home = MutableStateFlow(ActivityHomeUiState())
     val home: StateFlow<ActivityHomeUiState> = _home.asStateFlow()
@@ -90,16 +97,67 @@ class ActivityViewModel(
     val exchangeRates: StateFlow<Map<String, ExchangeRate>> = _exchangeRates.asStateFlow()
     private val exchangeRateSyncMutex = Mutex()
 
+    init {
+        snapshotStore?.readHome(currentUserId)?.let { snapshot ->
+            val key = homeCacheKey()
+            queryCache.seed(key, snapshot.value, snapshot.storedAtMillis)
+            val visible = snapshot.value.filterNot { it.activityId in deletedActivityIds }
+            _home.value = ActivityHomeUiState(
+                isLoading = false,
+                isRefreshing = false,
+                activities = visible,
+            )
+        }
+        exchangeRateRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.readCachedSupportedCurrencies().getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { _supportedCurrencies.value = it }
+            }
+        }
+    }
+
     fun detail(activityId: String): StateFlow<ActivityDetailUiState> = detailStates.getOrPut(activityId) {
+        if (activityId.isNotBlank() && activityId !in deletedActivityIds) {
+            val key = detailCacheKey(activityId)
+            val cached = queryCache.read(key)
+            val initialDetail = cached.value ?: snapshotStore?.readActivityDetail(currentUserId, activityId)?.let { snapshot ->
+                queryCache.seed(key, snapshot.value, snapshot.storedAtMillis)
+                snapshot.value
+            }
+            if (initialDetail != null) {
+                return@getOrPut MutableStateFlow(
+                    ActivityDetailUiState(
+                        isLoading = false,
+                        isRefreshing = false,
+                        detail = initialDetail,
+                    ),
+                )
+            }
+        }
         MutableStateFlow(ActivityDetailUiState())
     }.asStateFlow()
 
     fun clearMessage() { _message.value = null }
 
-    fun refreshExchangeRates() {
+    fun refreshExchangeRates(force: Boolean = false) {
         val repository = exchangeRateRepository ?: return
         viewModelScope.launch {
-            refreshExchangeRateCache(repository)
+            if (_supportedCurrencies.value.isEmpty()) {
+                repository.readCachedSupportedCurrencies().getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { _supportedCurrencies.value = it }
+            }
+            val shouldSync = force || repository.shouldSyncExchangeRates(
+                SessionQueryCache.EXCHANGE_RATE_SYNC_COOLDOWN_MILLIS,
+            )
+            if (shouldSync) {
+                refreshExchangeRateCache(repository)
+            } else if (_supportedCurrencies.value.isEmpty()) {
+                exchangeRateSyncMutex.withLock {
+                    repository.listSupportedCurrencies().onSuccess { _supportedCurrencies.value = it }
+                }
+            }
         }
     }
 
@@ -108,12 +166,27 @@ class ActivityViewModel(
         val base = baseCurrency.trim().uppercase()
         val quote = quoteCurrency.trim().uppercase()
         if (base.isBlank() || quote.isBlank()) return
+        if (base == quote) {
+            _exchangeRates.value = _exchangeRates.value + (
+                "$base:$quote" to ExchangeRate(base, quote, BigDecimal.ONE, null, "same_currency")
+            )
+            return
+        }
         viewModelScope.launch {
-            // Always re-read the selected pair after the server refresh. This
-            // avoids racing a stale local/server read against the Edge sync.
-            refreshExchangeRateCache(repository)
-            repository.getRate(base, quote).onSuccess { rate ->
-                _exchangeRates.value = _exchangeRates.value + ("$base:$quote" to rate)
+            val cachedRate = repository.readCachedRate(base, quote).getOrNull()
+            if (cachedRate != null) {
+                _exchangeRates.value = _exchangeRates.value + ("$base:$quote" to cachedRate)
+            }
+            val shouldSync = cachedRate == null || repository.shouldSyncExchangeRates(
+                SessionQueryCache.EXCHANGE_RATE_SYNC_COOLDOWN_MILLIS,
+            )
+            if (shouldSync) {
+                refreshExchangeRateCache(repository)
+            }
+            if (cachedRate == null || shouldSync) {
+                repository.getRate(base, quote).onSuccess { rate ->
+                    _exchangeRates.value = _exchangeRates.value + ("$base:$quote" to rate)
+                }
             }
         }
     }
@@ -262,7 +335,13 @@ class ActivityViewModel(
 
     fun loadHome(force: Boolean = false) {
         val key = homeCacheKey()
-        val cached = queryCache.read(key)
+        var cached = queryCache.read(key)
+        if (cached.state == QueryCacheState.Miss) {
+            snapshotStore?.readHome(currentUserId)?.let { snapshot ->
+                queryCache.seed(key, snapshot.value, snapshot.storedAtMillis)
+                cached = queryCache.read(key)
+            }
+        }
         if (!force && cached.state == QueryCacheState.Fresh && cached.value != null) {
             _home.value = ActivityHomeUiState(
                 isLoading = false,
@@ -310,11 +389,18 @@ class ActivityViewModel(
             }
             result.fold(
                 onSuccess = { cards ->
+                    val visibleCards = cards.filterNot { it.activityId in deletedActivityIds }
                     _home.value = ActivityHomeUiState(
                         isLoading = false,
                         isRefreshing = false,
-                        activities = cards.filterNot { it.activityId in deletedActivityIds },
+                        activities = visibleCards,
                     )
+                    snapshotStore?.let { store ->
+                        val storedAt = queryCache.currentTimeMillis()
+                        withContext(snapshotDispatcher) {
+                            store.writeHome(currentUserId, visibleCards, storedAt)
+                        }
+                    }
                 },
                 onFailure = { error ->
                     _home.value = _home.value.copy(
@@ -330,6 +416,20 @@ class ActivityViewModel(
     }
 
     fun refreshHome() = loadHome(force = true)
+
+    fun loadPersonalOverview(force: Boolean = false) {
+        val key = personalOverviewCacheKey()
+        val cached = queryCache.read(key)
+        if (!force && cached.state == QueryCacheState.Fresh && cached.value != null) {
+            _personalOverview.value = PersonalOverviewUiState(
+                isLoading = false,
+                isRefreshing = false,
+                overview = cached.value,
+            )
+            return
+        }
+        refreshPersonalOverview()
+    }
 
     fun refreshPersonalOverview() {
         if (personalOverviewLoadInFlight) return
@@ -415,7 +515,13 @@ class ActivityViewModel(
             return
         }
         val key = detailCacheKey(activityId)
-        val cached = queryCache.read(key)
+        var cached = queryCache.read(key)
+        if (cached.state == QueryCacheState.Miss) {
+            snapshotStore?.readActivityDetail(currentUserId, activityId)?.let { snapshot ->
+                queryCache.seed(key, snapshot.value, snapshot.storedAtMillis)
+                cached = queryCache.read(key)
+            }
+        }
         if (!force && cached.state == QueryCacheState.Fresh && cached.value != null) {
             state.value = ActivityDetailUiState(
                 isLoading = false,
@@ -448,6 +554,12 @@ class ActivityViewModel(
                         isRefreshing = false,
                         detail = it,
                     )
+                    snapshotStore?.let { store ->
+                        val storedAt = queryCache.currentTimeMillis()
+                        withContext(snapshotDispatcher) {
+                            store.writeActivityDetail(currentUserId, activityId, it, storedAt)
+                        }
+                    }
                 },
                 onFailure = { error ->
                     val kind = (error as? ActivityOperationException)?.kind
@@ -456,6 +568,7 @@ class ActivityViewModel(
                     if (!keepCachedDetail) clearActivitySessionData(activityId, messageFor(error))
                     state.value = ActivityDetailUiState(
                         isLoading = false,
+                        isRefreshing = false,
                         detail = existing.takeIf { keepCachedDetail },
                         errorMessage = messageFor(error),
                     )
@@ -782,7 +895,10 @@ class ActivityViewModel(
     }
 
     /** Clears the injected session cache on sign-out/session destruction. */
-    fun clearSessionCache() = queryCache.clear()
+    fun clearSessionCache() {
+        queryCache.clear()
+        snapshotStore?.clearUser(currentUserId)
+    }
 
     /** Remove every scoped read model after access is denied or the activity disappears. */
     private fun clearActivitySessionData(activityId: String, errorMessage: String) {
@@ -825,6 +941,9 @@ class ActivityViewModel(
         queryCache.removePrefix("financial-query:preview:$activityId")
         queryCache.removePrefix("transfer-query:$activityId:")
         queryCache.removePrefix("attachment-query:$activityId:")
+        snapshotStore?.removeActivityDetail(currentUserId, activityId)
+        snapshotStore?.removeExpenseScope(currentUserId, activityId)
+        snapshotStore?.removeHome(currentUserId)
     }
 
     private fun homeCacheKey() = QueryCacheKey<List<ActivityCardUiModel>>("activity-query:$currentUserId:home")
@@ -855,6 +974,7 @@ class ActivityViewModel(
         private val participantExpenseShareRepository: ParticipantExpenseShareRepository = ParticipantExpenseShareRepositoryFactory.create(),
         private val queryCache: SessionQueryCache = SessionQueryCache(),
         private val exchangeRateRepository: ExchangeRateRepository? = null,
+        private val snapshotStore: QuerySnapshotStore? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T = ActivityViewModel(
@@ -863,6 +983,7 @@ class ActivityViewModel(
             participantExpenseShareRepository,
             queryCache,
             exchangeRateRepository,
+            snapshotStore,
         ) as T
     }
 }

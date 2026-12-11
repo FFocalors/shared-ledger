@@ -25,6 +25,9 @@ import com.ffocalors.sharedledger.data.expense.UpdateExpenseInput
 import com.ffocalors.sharedledger.ui.screens.createDefaultExpenseDraft
 import com.ffocalors.sharedledger.ui.screens.ExpenseSplitMethodUi
 import com.ffocalors.sharedledger.ui.screens.formatExpenseDetailAmount
+import com.ffocalors.sharedledger.ui.cache.InMemoryQuerySnapshotStore
+import com.ffocalors.sharedledger.ui.cache.SessionQueryCache
+import com.ffocalors.sharedledger.ui.components.ExpenseCardUiModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -630,6 +633,62 @@ class ExpenseViewModelTest {
         assertEquals("张三等2人", expense.copy(payerNames = listOf("张三", "李四")).toExpenseCardUiModel().payerName)
         assertNull(expense.toExpenseCardUiModel().payerName)
         assertNull(expense.copy(payerNames = emptyList()).toExpenseCardUiModel().payerName)
+    }
+
+    @Test
+    fun snapshotStoreSeedsExpenseListWithoutNetworkAndPersistsFreshReads() = runTest(dispatcher) {
+        Dispatchers.setMain(dispatcher)
+        val snapshotStore = InMemoryQuerySnapshotStore()
+        val cachedState = ExpenseListUiState(
+            isLoading = false,
+            expenses = listOf(
+                ExpenseCardUiModel(
+                    name = "缓存晚餐",
+                    amount = BigDecimal("88"),
+                    currencyCode = "CNY",
+                    payerName = "Alice",
+                    participantCount = 2,
+                    expenseId = "exp-cached",
+                ),
+            ),
+            totalBaseAmount = BigDecimal("88"),
+            participantBound = true,
+            currencyCode = "CNY",
+        )
+        snapshotStore.writeExpenseList(
+            userId = "user-1",
+            scopeKey = "activity:activity-real",
+            currencyCode = "CNY",
+            state = cachedState,
+            storedAtMillis = 10_000L,
+            activityId = "activity-real",
+        )
+        val repository = FakeExpenseRepository()
+        val cache = SessionQueryCache(
+            ttlMillis = SessionQueryCache.APP_QUERY_TTL_MILLIS,
+            clock = { 20_000L },
+            refreshScope = this,
+        )
+        val viewModel = ExpenseViewModel(
+            repository = repository,
+            currentUserId = "user-1",
+            shareRepository = fakeShareRepository(repository),
+            queryCache = cache,
+            snapshotStore = snapshotStore,
+            snapshotDispatcher = dispatcher,
+        )
+
+        viewModel.loadByActivity("activity-real", baseCurrency = "CNY")
+        advanceUntilIdle()
+
+        assertEquals("缓存晚餐", viewModel.listState("activity:activity-real").value.expenses.single().name)
+        assertTrue(repository.activityIncludeDeleted.isEmpty())
+
+        viewModel.loadByActivity("activity-real", force = true, baseCurrency = "CNY")
+        advanceUntilIdle()
+
+        assertEquals("expense-real", viewModel.listState("activity:activity-real").value.expenses.single().expenseId)
+        assertEquals("expense-real", snapshotStore.readExpenseList("user-1", "activity:activity-real", "CNY", "activity-real")?.value?.expenses?.single()?.expenseId)
     }
 
     private fun validDraft() = ExpenseFormDraft(

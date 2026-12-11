@@ -21,6 +21,8 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertFalse
+import java.nio.file.Files
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -237,6 +239,49 @@ class AttachmentViewModelTest {
         assertEquals(2, repository.listCalls)
         } finally {
             Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun beginExpenseDraftIsIdempotentAndRestoresPendingAttachmentsFromDiskStore() = runBlocking {
+        val root = Files.createTempDirectory("attachment-draft-test").toFile()
+        try {
+            val draftStore = DiskAttachmentDraftStore(root)
+            val repository = FakeAttachmentRepository().apply {
+                createResult = AttachmentUploadResult.Completed(
+                    metadata("attachment-1", "expense-1", AttachmentStatus.READY),
+                )
+            }
+            val firstVm = AttachmentViewModel(
+                repository = repository,
+                draftStore = draftStore,
+                draftKey = "draft-1",
+            )
+            val scope = firstVm.beginExpenseDraft("activity-1", "unit-1").scope!!
+            val added = firstVm.addPreparedImage(scope, prepared()) as AttachmentWriteResult.Accepted
+
+            // 同一作用域再次调用 beginExpenseDraft 必须幂等保留现有草稿图片
+            firstVm.beginExpenseDraft("activity-1", "unit-1")
+            assertEquals(1, firstVm.uiState.value.items.size)
+
+            // 模拟进程重建后的新 ViewModel 通过同一 draftKey 从磁盘恢复待上传图片
+            val recreatedVm = AttachmentViewModel(
+                repository = repository,
+                draftStore = draftStore,
+                draftKey = "draft-1",
+            )
+            recreatedVm.beginExpenseDraft("activity-1", "unit-1")
+            val restored = recreatedVm.uiState.value.items.single()
+            assertEquals(added.clientId, restored.clientId)
+            assertArrayEquals(byteArrayOf(1, 2, 3), restored.bytes)
+
+            // 全部上传完成后自动清理草稿目录
+            val batch = recreatedVm.uploadExpenseAttachments("expense-1")
+            assertTrue(batch is AttachmentBatchResult.Completed)
+            assertTrue(draftStore.readDrafts("draft-1").isEmpty())
+            assertFalse(root.resolve("draft-1").exists())
+        } finally {
+            root.deleteRecursively()
         }
     }
 

@@ -22,12 +22,16 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import com.ffocalors.sharedledger.ui.components.SharedLedgerIcons
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Sort
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Immutable
@@ -185,6 +189,7 @@ fun FundRecordsScreen(
         sortOrder = sortOrder,
         modifier = modifier,
         dataSourceLabel = ledgerUnitId,
+        isRefreshing = financialState?.isRefreshing == true,
         onBack = onBack,
         onFilterSelected = { selectedFilter = it },
         onSortOrderChanged = { sortOrder = it },
@@ -197,6 +202,7 @@ fun FundRecordsScreen(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FundRecordsScreen(
     uiState: FundRecordsUiState,
@@ -204,6 +210,7 @@ fun FundRecordsScreen(
     sortOrder: FundRecordSortOrder = FundRecordSortOrder.NEWEST_FIRST,
     modifier: Modifier = Modifier,
     dataSourceLabel: String? = null,
+    isRefreshing: Boolean = false,
     onBack: (() -> Unit)? = null,
     onFilterSelected: ((FundRecordFilter) -> Unit)? = null,
     onSortOrderChanged: ((FundRecordSortOrder) -> Unit)? = null,
@@ -236,19 +243,38 @@ fun FundRecordsScreen(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter,
         ) {
-            LazyColumn(
+            val pullToRefreshState = rememberPullToRefreshState()
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = { onRefresh?.invoke() },
+                state = pullToRefreshState,
                 modifier = Modifier
                     .widthIn(max = SharedLedgerDimens.ContentMaxWidth)
-                    .fillMaxSize()
-                    .sharedLedgerHazeSource(hazeState),
-                contentPadding = PaddingValues(
-                    start = SharedLedgerDimens.PageHorizontalPadding,
-                    top = paddingValues.calculateTopPadding(),
-                    end = SharedLedgerDimens.PageHorizontalPadding,
-                    bottom = paddingValues.calculateBottomPadding() + SharedLedgerSpacing.Large,
-                ),
-                verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.MediumSmall),
+                    .fillMaxSize(),
+                indicator = {
+                    if (onRefresh != null) {
+                        PullToRefreshDefaults.Indicator(
+                            state = pullToRefreshState,
+                            isRefreshing = isRefreshing,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = paddingValues.calculateTopPadding()),
+                        )
+                    }
+                },
             ) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .sharedLedgerHazeSource(hazeState),
+                    contentPadding = PaddingValues(
+                        start = SharedLedgerDimens.PageHorizontalPadding,
+                        top = paddingValues.calculateTopPadding(),
+                        end = SharedLedgerDimens.PageHorizontalPadding,
+                        bottom = paddingValues.calculateBottomPadding() + SharedLedgerSpacing.Large,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.MediumSmall),
+                ) {
                 item(key = "filters") {
                     FilterSection(
                         effectiveFundRecordFilter(selectedFilter, prepaymentEnabled),
@@ -290,6 +316,7 @@ fun FundRecordsScreen(
                     is FundRecordsUiState.Error -> item(key = "error") {
                         ErrorState(message = uiState.message, onRetry = onRetry)
                     }
+                }
                 }
             }
         }

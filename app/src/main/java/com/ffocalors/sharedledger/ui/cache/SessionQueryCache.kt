@@ -108,6 +108,23 @@ class SessionQueryCache(
     }
 
     /**
+     * 仅在内存中该 key 尚无缓存条目且无在途刷新时，将本地磁盘快照按原始存储时间注入内存。
+     * 注入后若距离 storedAtMillis 尚未超过 ttlMillis，自动作为 Fresh 命中；否则作为 Stale 供 SWR 使用。
+     */
+    fun <T : Any> seed(key: QueryCacheKey<T>, value: T, storedAtMillis: Long): Boolean {
+        return synchronized(lock) {
+            if (entries.containsKey(key.value) || key.value in staleKeys || flights.containsKey(key.value)) {
+                false
+            } else {
+                entries[key.value] = Entry(value, storedAtMillis)
+                true
+            }
+        }
+    }
+
+    fun currentTimeMillis(): Long = clock.nowMillis()
+
+    /**
      * Reads a fresh value or performs a shared refresh. A forced refresh always
      * bypasses a fresh entry, but still joins an existing refresh for the key.
      */
@@ -311,5 +328,8 @@ class SessionQueryCache(
 
     companion object {
         const val DEFAULT_TTL_MILLIS = 60_000L
+        const val APP_QUERY_TTL_MILLIS = 10 * 60_000L
+        const val FOREGROUND_REFRESH_COOLDOWN_MILLIS = 3 * 60_000L
+        const val EXCHANGE_RATE_SYNC_COOLDOWN_MILLIS = 6 * 60 * 60_000L
     }
 }

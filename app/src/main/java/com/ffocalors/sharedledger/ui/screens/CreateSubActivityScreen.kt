@@ -79,11 +79,10 @@ fun CreateSubActivityScreen(
         )
     } ?: participants
     var activityName by rememberSaveable { mutableStateOf("") }
-    var selectedIdsCsv by rememberSaveable(displayParticipants.joinToString("|") { it.id }) {
-        mutableStateOf(displayParticipants.joinToString("|") { it.id })
-    }
+    var deselectedIdsCsv by rememberSaveable { mutableStateOf("") }
     val hazeState = rememberSharedLedgerHazeState()
-    val selectedIds = selectedIdsCsv.split("|").filter { it.isNotBlank() }.toSet()
+    val deselectedIds = deselectedIdsCsv.split("|").filter { it.isNotBlank() }.toSet()
+    val selectedIds = displayParticipants.map { it.id }.filterNot { it in deselectedIds }.toSet()
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -186,13 +185,10 @@ fun CreateSubActivityScreen(
                                     .fillMaxWidth()
                                     .clip(SharedLedgerRadius.Medium)
                                     .clickable {
-                                        val nextIds = selectedIds.toMutableSet().apply {
-                                            if (selected) remove(participant.id) else add(participant.id)
+                                        val nextDeselected = deselectedIds.toMutableSet().apply {
+                                            if (selected) add(participant.id) else remove(participant.id)
                                         }
-                                        selectedIdsCsv = displayParticipants
-                                            .map { it.id }
-                                            .filter { it in nextIds }
-                                            .joinToString("|")
+                                        deselectedIdsCsv = nextDeselected.joinToString("|")
                                     }
                                     .padding(
                                         horizontal = SharedLedgerSpacing.MediumSmall,
