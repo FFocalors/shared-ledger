@@ -35,6 +35,22 @@ object TransferErrorMapper {
         }
     }
 
+    internal fun isStaleVersion(error: Throwable): Boolean {
+        val code = findSqlState(error)
+        if (code == "40001" || code == "40P01") return true
+        var current: Throwable? = error
+        while (current != null) {
+            val msg = current.message.orEmpty()
+            if (msg.contains("financial_version mismatch", ignoreCase = true) ||
+                msg.contains("repayment debt changed while committing", ignoreCase = true)
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
+    }
+
     private fun findSqlState(error: Throwable): String? {
         val pattern = Regex("(?i)(?:sqlstate|errcode|\\\"code\\\"|\\bcode)\\s*[=: ]+\\\"?([0-9A-Z]{5})")
         var current: Throwable? = error

@@ -1,5 +1,6 @@
 package com.ffocalors.sharedledger.data.transfer
 
+import com.ffocalors.sharedledger.domain.settlement.RepaymentDebtRow
 import java.math.BigDecimal
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
@@ -105,5 +106,38 @@ class TransferSelectionTest {
         assertEquals("bob", receive.participantId)
         assertEquals(listOf("CNY", "EUR"), receive.currencyOptions.map { it.currencyCode })
         assertEquals(listOf(BigDecimal("160"), BigDecimal("20")), receive.currencyOptions.map { it.amount })
+    }
+
+    @Test
+    fun deriveExpenseOptionsPreservesTinyOriginalCurrencyRowsAndFiltersByCurrency() {
+        val rows = listOf(
+            RepaymentDebtRow(
+                expenseId = "exp-jpy-tiny",
+                debtorParticipantId = "me",
+                creditorParticipantId = "alice",
+                debtCurrency = "JPY",
+                remainingOriginalAmount = BigDecimal("0.0100"),
+                remainingBaseAmount = BigDecimal("0.0"),
+                financialVersion = 3L,
+            ),
+            RepaymentDebtRow(
+                expenseId = "exp-cny",
+                debtorParticipantId = "me",
+                creditorParticipantId = "alice",
+                debtCurrency = "CNY",
+                remainingOriginalAmount = BigDecimal("10.0000"),
+                remainingBaseAmount = BigDecimal("10.0"),
+                financialVersion = 3L,
+            ),
+        )
+
+        val all = deriveExpenseOptions(rows)
+        assertEquals(listOf("exp-jpy-tiny", "exp-cny"), all.map { it.expenseId })
+
+        val baseOnly = deriveExpenseOptionsForCurrency(rows, currency = "CNY", baseCurrency = "CNY")
+        assertEquals(listOf("exp-cny"), baseOnly.map { it.expenseId })
+
+        val jpyOnly = deriveExpenseOptionsForCurrency(rows, currency = "JPY", baseCurrency = "CNY")
+        assertEquals(listOf("exp-jpy-tiny"), jpyOnly.map { it.expenseId })
     }
 }

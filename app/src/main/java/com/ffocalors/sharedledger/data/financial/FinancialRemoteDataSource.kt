@@ -93,8 +93,24 @@ internal class FinancialRemoteDataSource(private val client: SupabaseClient) {
                 filter { eq("activity_id", activityId) }
             }.decodeList<FinancialClaimRowDto>()
         }
-        val participants = participantsRequest.await()
+        // 先读取 activities（获取基准币种与 financial_version），再并发拉取投影表，保证版本不新于投影数据
         val currency = currencyRequest.await()
+        val accountsRequest = async {
+            client.from("prepayment_accounts").select {
+                filter { eq("activity_id", activityId) }
+            }.decodeList<FinancialAccountRowDto>()
+        }
+        val usagesRequest = async {
+            client.from("prepayment_usages").select {
+                filter { eq("activity_id", activityId) }
+            }.decodeList<FinancialPrepaymentUsageRowDto>()
+        }
+        val bilateralDebtsRequest = async {
+            client.from("bilateral_debts").select {
+                filter { eq("activity_id", activityId) }
+            }.decodeList<FinancialBilateralDebtRowDto>()
+        }
+        val participants = participantsRequest.await()
         val claims = claimsRequest.await()
         val profiles = loadClaimedProfiles(claims)
         val participantsWithAvatars = participants.map { participant ->
@@ -107,16 +123,6 @@ internal class FinancialRemoteDataSource(private val client: SupabaseClient) {
         val currentParticipantId = claims.firstOrNull { it.userId == userId }?.participantId
         val claimedParticipantIds = claims.map { it.participantId }.toSet()
         val canActOnBehalf = currency.createdBy == userId
-        val accountsRequest = async {
-            client.from("prepayment_accounts").select {
-                filter { eq("activity_id", activityId) }
-            }.decodeList<FinancialAccountRowDto>()
-        }
-        val usagesRequest = async {
-            client.from("prepayment_usages").select {
-                filter { eq("activity_id", activityId) }
-            }.decodeList<FinancialPrepaymentUsageRowDto>()
-        }
         val accounts = accountsRequest.await().mapNotNull { row ->
             val owner = participantsWithAvatars.firstOrNull { it.participantId == row.ownerParticipantId }
             val custodian = participantsWithAvatars.firstOrNull { it.participantId == row.custodianParticipantId }
@@ -138,6 +144,18 @@ internal class FinancialRemoteDataSource(private val client: SupabaseClient) {
             loadSupportedCurrencies()
         } else emptyList()
         val normalizedBaseCurrency = currency.baseCurrency.trim().uppercase()
+        val bilateralDebts = bilateralDebtsRequest.await().mapNotNull { row ->
+            val baseAmt = (row.baseAmount ?: row.amount)?.toFinancialBigDecimal() ?: BigDecimal.ZERO
+            val origAmt = (row.originalAmount ?: row.amount)?.toFinancialBigDecimal() ?: baseAmt
+            if (origAmt <= BigDecimal.ZERO && baseAmt <= BigDecimal.ZERO) return@mapNotNull null
+            BilateralDebtSnapshot(
+                debtorParticipantId = row.debtorParticipantId,
+                creditorParticipantId = row.creditorParticipantId,
+                currency = (row.currency ?: normalizedBaseCurrency).trim().uppercase(),
+                originalAmount = origAmt,
+                baseAmount = baseAmt,
+            )
+        }
         FinancialContext(
             activityId = activityId,
             currency = normalizedBaseCurrency,
@@ -153,6 +171,7 @@ internal class FinancialRemoteDataSource(private val client: SupabaseClient) {
                 .filter { it.length == 3 }
                 .distinct(),
             financialVersion = currency.financialVersion,
+            bilateralDebts = bilateralDebts,
         )
     }
 

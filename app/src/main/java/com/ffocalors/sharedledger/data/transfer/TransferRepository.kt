@@ -1,6 +1,7 @@
 package com.ffocalors.sharedledger.data.transfer
 
 import com.ffocalors.sharedledger.data.supabase.SupabaseClientProvider
+import com.ffocalors.sharedledger.domain.settlement.RepaymentDebtRow
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.postgrest.exception.PostgrestRestException
@@ -23,6 +24,35 @@ interface TransferRepository {
         toParticipantId: String,
         currency: String,
     ): Result<List<SettlementExpenseOption>> = Result.success(emptyList())
+
+    suspend fun loadRepaymentDebts(
+        activityId: String,
+        fromParticipantId: String,
+        toParticipantId: String,
+        baseCurrency: String,
+    ): Result<List<RepaymentDebtRow>> = loadExpenseCandidates(
+        activityId = activityId,
+        fromParticipantId = fromParticipantId,
+        toParticipantId = toParticipantId,
+        currency = baseCurrency,
+    ).map { options ->
+        options.mapIndexed { index, option ->
+            RepaymentDebtRow(
+                expenseId = option.expenseId,
+                debtorParticipantId = option.debtorParticipantId,
+                creditorParticipantId = option.creditorParticipantId,
+                subActivityId = option.subActivityId,
+                subActivityName = option.subActivityName,
+                title = option.title,
+                occurredAt = option.occurredAt,
+                debtCurrency = option.normalizedCurrencyCode,
+                remainingOriginalAmount = option.remainingOriginalAmount,
+                remainingBaseAmount = option.remainingBaseAmount,
+                financialVersion = option.financialVersion,
+                serverOrder = index,
+            )
+        }
+    }
     suspend fun createSettlement(input: CreateSettlementTransferInput): Result<SettlementTransferResult>
 
     suspend fun previewSettlement(input: PreviewSettlementInput): Result<SettlementPreview> =
@@ -196,6 +226,26 @@ class SupabaseTransferRepository(private val client: SupabaseClient) : TransferR
         rows.mapNotNull { row -> row.toExpenseOption(fromParticipantId, toParticipantId) }
     }.mapFailure()
 
+    override suspend fun loadRepaymentDebts(
+        activityId: String,
+        fromParticipantId: String,
+        toParticipantId: String,
+        baseCurrency: String,
+    ): Result<List<RepaymentDebtRow>> = runCatching {
+        val rows = client.postgrest.rpc(
+            "list_transfer_expense_candidates",
+            SettlementRpcPayloadBuilder.listExpenseCandidates(
+                activityId = activityId,
+                fromParticipantId = fromParticipantId,
+                toParticipantId = toParticipantId,
+                currency = baseCurrency.trim().uppercase(),
+            ),
+        ).decodeList<SettlementExpenseRowDto>()
+        rows.mapIndexedNotNull { index, row ->
+            row.toRepaymentDebtRow(fromParticipantId, toParticipantId, index)
+        }
+    }.mapFailure()
+
     override suspend fun createSettlementWrite(input: CreateSettlementTransferInput): TransferWriteResult<SettlementTransferResult> =
         createSettlement(input).toTransferWriteResult()
 
@@ -218,10 +268,12 @@ class SupabaseTransferRepository(private val client: SupabaseClient) : TransferR
 internal fun <T> Result<T>.toTransferWriteResult(): TransferWriteResult<T> = fold(
     onSuccess = { TransferWriteResult.success(it) },
     onFailure = {
-        if (TransferErrorMapper.isTransferNetworkFailure(it)) {
-            TransferWriteResult.unknown("转账写入结果未知，请先刷新资金记录确认，勿重复提交")
-        } else {
-            TransferWriteResult.failure(TransferErrorMapper.toUserMessage(it))
+        when {
+            TransferErrorMapper.isStaleVersion(it) ->
+                TransferWriteResult.staleVersion(TransferErrorMapper.toUserMessage(it))
+            TransferErrorMapper.isTransferNetworkFailure(it) ->
+                TransferWriteResult.unknown("转账写入结果未知，请先刷新资金记录确认，勿重复提交")
+            else -> TransferWriteResult.failure(TransferErrorMapper.toUserMessage(it))
         }
     },
 )
@@ -466,6 +518,12 @@ class UnavailableTransferRepository : TransferRepository {
         toParticipantId: String,
         currency: String,
     ) = unavailable<List<SettlementExpenseOption>>()
+    override suspend fun loadRepaymentDebts(
+        activityId: String,
+        fromParticipantId: String,
+        toParticipantId: String,
+        baseCurrency: String,
+    ) = unavailable<List<RepaymentDebtRow>>()
     override suspend fun createSettlement(input: CreateSettlementTransferInput) = unavailable<SettlementTransferResult>()
 }
 
@@ -473,6 +531,71 @@ private fun JsonElement?.toBigDecimalOrNull(): BigDecimal? = when (this) {
     null, JsonNull -> null
     is JsonPrimitive -> content.toBigDecimalOrNull()
     else -> null
+}
+
+private fun SettlementExpenseRowDto.toRepaymentDebtRow(
+    fallbackFromParticipantId: String,
+    fallbackToParticipantId: String,
+    serverOrder: Int,
+): RepaymentDebtRow? {
+    val from = debtorParticipantId ?: fallbackFromParticipantId
+    val to = creditorParticipantId ?: fallbackToParticipantId
+    val original = remainingOriginalAmount.toBigDecimalOrNull() ?: return null
+    val base = remainingBaseAmount.toBigDecimalOrNull() ?: BigDecimal.ZERO.setScale(1)
+    val code = debtCurrency.orEmpty().trim().uppercase()
+    if (expenseId.isBlank() || code.isBlank() || original <= BigDecimal.ZERO) return null
+    return RepaymentDebtRow(
+        expenseId = expenseId,
+        debtorParticipantId = from,
+        creditorParticipantId = to,
+        subActivityId = ledgerUnitId,
+        subActivityName = ledgerUnitName,
+        title = title,
+        occurredAt = occurredAt,
+        debtCurrency = code,
+        remainingOriginalAmount = original,
+        remainingBaseAmount = base,
+        financialVersion = financialVersion,
+        serverOrder = serverOrder,
+    )
+}
+
+internal fun deriveExpenseOptions(rows: List<RepaymentDebtRow>): List<SettlementExpenseOption> =
+    rows.asSequence()
+        .filter { it.remainingOriginalAmount > BigDecimal.ZERO }
+        .map { row ->
+            SettlementExpenseOption(
+                expenseId = row.expenseId,
+                debtorParticipantId = row.debtorParticipantId,
+                creditorParticipantId = row.creditorParticipantId,
+                subActivityId = row.subActivityId,
+                subActivityName = row.subActivityName,
+                title = row.title,
+                occurredAt = row.occurredAt,
+                currencyCode = row.normalizedDebtCurrency,
+                remainingOriginalAmount = row.remainingOriginalAmount,
+                remainingBaseAmount = row.remainingBaseAmount,
+                financialVersion = row.financialVersion,
+            )
+        }
+        .distinctBy { it.expenseId }
+        .toList()
+
+internal fun deriveExpenseOptionsForCurrency(
+    rows: List<RepaymentDebtRow>,
+    currency: String,
+    baseCurrency: String,
+): List<SettlementExpenseOption> {
+    val normalizedCurrency = currency.trim().uppercase()
+    val normalizedBase = baseCurrency.trim().uppercase()
+    val isBase = normalizedCurrency == normalizedBase
+    return deriveExpenseOptions(rows).filter { option ->
+        if (isBase) {
+            option.remainingOriginalAmount > BigDecimal.ZERO && option.remainingBaseAmount > BigDecimal.ZERO
+        } else {
+            option.normalizedCurrencyCode == normalizedCurrency && option.remainingOriginalAmount > BigDecimal.ZERO
+        }
+    }
 }
 
 private fun SettlementExpenseRowDto.toExpenseOption(

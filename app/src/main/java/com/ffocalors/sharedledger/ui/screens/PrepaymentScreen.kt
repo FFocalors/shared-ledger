@@ -68,7 +68,6 @@ import com.ffocalors.sharedledger.ui.theme.SharedLedgerTextStyles
 import com.ffocalors.sharedledger.ui.theme.SurfaceWarmLowest
 import com.ffocalors.sharedledger.ui.theme.AvatarBackground
 import java.math.BigDecimal
-import kotlinx.coroutines.delay
 
 enum class PrepaymentMode { FUND, RETURN }
 
@@ -79,6 +78,7 @@ fun PrepaymentScreen(
     isLoading: Boolean,
     isSubmitting: Boolean,
     errorMessage: String?,
+    noticeMessage: String? = null,
     onRetry: () -> Unit,
     onBack: () -> Unit,
     onSubmit: (ownerId: String, custodianId: String, amount: BigDecimal, currency: String, onBehalfOfParticipantId: String?) -> Unit,
@@ -185,10 +185,9 @@ fun PrepaymentScreen(
             isValidPrepaymentActingParty(choice, currentId, selectedOnBehalfId)
         } == true
     }
-    LaunchedEffect(mode, selected?.key, amountText, selectedOnBehalfId, onPreviewRequested) {
+    LaunchedEffect(mode, selected?.key, amountText, selectedOnBehalfId, context?.financialVersion, onPreviewRequested) {
         val choice = selected
         if (mode == PrepaymentMode.FUND && choice != null && valid && onPreviewRequested != null) {
-            delay(250)
             onPreviewRequested(
                 choice.ownerId,
                 choice.custodianId,
@@ -316,6 +315,22 @@ fun PrepaymentScreen(
                         if (mode == PrepaymentMode.FUND) "预存会先抵扣当前已有债务，剩余部分进入预存余额。" else "返还金额不能超过服务端记录的可用余额。",
                         style = SharedLedgerTextStyles.BodySecondary,
                     )
+                }
+            }
+            noticeMessage?.takeIf { it.isNotBlank() }?.let { notice ->
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = SharedLedgerRadius.Medium,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
+                        Text(
+                            text = notice,
+                            style = SharedLedgerTextStyles.BodySecondary,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(SharedLedgerSpacing.Medium),
+                        )
+                    }
                 }
             }
             if (isLoading) {

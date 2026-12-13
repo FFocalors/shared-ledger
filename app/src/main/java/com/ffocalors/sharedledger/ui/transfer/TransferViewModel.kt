@@ -22,8 +22,15 @@ import com.ffocalors.sharedledger.data.transfer.TransferRepository
 import com.ffocalors.sharedledger.data.transfer.TransferRepositoryFactory
 import com.ffocalors.sharedledger.data.transfer.TransferRequestStore
 import com.ffocalors.sharedledger.data.transfer.PreferencesTransferRequestStore
+import com.ffocalors.sharedledger.BuildConfig
 import com.ffocalors.sharedledger.data.transfer.TransferWriteState
+import com.ffocalors.sharedledger.data.transfer.deriveExpenseOptions
 import com.ffocalors.sharedledger.data.common.ReadFailureKind
+import com.ffocalors.sharedledger.domain.settlement.LocalRepaymentPreviewEngine
+import com.ffocalors.sharedledger.domain.settlement.LocalRepaymentPreviewResult
+import com.ffocalors.sharedledger.domain.settlement.RepaymentDebtRow
+import com.ffocalors.sharedledger.domain.settlement.RepaymentSnapshot
+import com.ffocalors.sharedledger.ui.debug.LocalPreviewParityChecker
 import com.ffocalors.sharedledger.data.common.readFailureKind
 import com.ffocalors.sharedledger.data.common.shouldRemoveCachedRead
 import com.ffocalors.sharedledger.ui.screens.TransferDraft
@@ -33,6 +40,9 @@ import com.ffocalors.sharedledger.ui.cache.SessionQueryCache
 import java.math.BigDecimal
 import java.time.Instant
 import java.util.UUID
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +60,7 @@ data class TransferCandidateUi(
     val onBehalfOptions: List<SettlementParticipant> = emptyList(),
     val currencyOptions: List<SettlementCurrencyOption> = emptyList(),
     val expenseOptions: List<SettlementExpenseOption> = emptyList(),
+    val repaymentDebts: List<RepaymentDebtRow> = emptyList(),
     val candidateKey: String = "${kind.name}:$fromParticipantId->$toParticipantId",
     val claimedUserId: String? = null,
     val avatarStyle: String? = null,
@@ -75,26 +86,42 @@ data class TransferUiState(
     val preview: SettlementPreview? = null,
     val previewErrorMessage: String? = null,
     val previewRequired: Boolean = false,
+    val isLoadingExpenseOptions: Boolean = false,
+    val noticeMessage: String? = null,
 )
+
+internal const val STALE_VERSION_RECALCULATED_MESSAGE =
+    "账务刚被其他成员更新，已按最新数据重新试算，请核对后再次确认"
 
 class TransferViewModel(
     private val repository: TransferRepository,
     private val queryCache: SessionQueryCache = SessionQueryCache(),
     private val currentUserId: String = "",
     private val requestStore: TransferRequestStore = InMemoryTransferRequestStore(),
+    private val parityChecker: LocalPreviewParityChecker? = null,
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(TransferUiState())
     val uiState: StateFlow<TransferUiState> = _uiState.asStateFlow()
     private var loadedActivityId: String? = null
     private var loadedDirection: SettlementDirection? = null
     private var previewGeneration = 0L
+    private var lastPreviewDraft: TransferDraft? = null
+    private var autoReloadedVersionForActivity: Pair<String, Long?>? = null
 
     fun load(activityId: String, direction: SettlementDirection, force: Boolean = false) {
         previewGeneration += 1
         val key = contextKey(activityId, direction)
         val cached = queryCache.read(key)
+        if (force) {
+            _uiState.value = _uiState.value.copy(noticeMessage = null)
+        }
+        val hasCandidates = { ctx: com.ffocalors.sharedledger.data.transfer.SettlementContext ->
+            ctx.candidates.isNotEmpty() || ctx.onBehalfCandidates.isNotEmpty()
+        }
         if (!force && cached.state == QueryCacheState.Fresh && cached.value != null) {
-            _uiState.value = toUiState(cached.value, direction)
+            _uiState.value = toUiState(cached.value, direction).copy(
+                isLoadingExpenseOptions = hasCandidates(cached.value),
+            )
             loadedActivityId = activityId
             loadedDirection = direction
             viewModelScope.launch {
@@ -117,6 +144,7 @@ class TransferViewModel(
                 onSuccess = {
                     _uiState.value = toUiState(it, direction).copy(
                         pendingRequest = readPendingRequest(activityId, direction),
+                        isLoadingExpenseOptions = hasCandidates(it),
                     )
                     enrichExpenseOptions(it)
                 },
@@ -189,7 +217,7 @@ class TransferViewModel(
                 setError("账单抵扣预览已过期，请等待刷新后再提交")
             !isValidActingParty(state, candidate, draft.onBehalfOfParticipantId) -> setError("请选择有效的代记参与人")
             else -> {
-                _uiState.value = state.copy(isSubmitting = true, errorMessage = null)
+                _uiState.value = state.copy(isSubmitting = true, errorMessage = null, noticeMessage = null)
                 viewModelScope.launch {
                     val currency = draft.currency.ifBlank { state.baseCurrency }.trim().uppercase()
                     val direction = loadedDirection ?: when (draft.mode) {
@@ -235,17 +263,21 @@ class TransferViewModel(
                         onSuccess(result.value)
                     } else {
                         if (!result.isUnknown) removePendingRequest(pending)
-                        if (result.isUnknown) {
+                        if (result.isUnknown || result.isStaleVersion) {
                             queryCache.invalidatePrefix("transfer-query:${draft.activityId}:")
                             invalidateFinancialReadCaches(draft.activityId)
                         }
-                        _uiState.value = _uiState.value.copy(
-                            isSubmitting = false,
-                            errorMessage = result.errorMessage ?: "转账失败",
-                            submissionBlocked = false,
-                            writeState = result.state,
-                            pendingRequest = pending.takeIf { result.isUnknown },
-                        )
+                        if (result.isStaleVersion) {
+                            refreshAfterStaleVersion(draft.activityId, direction)
+                        } else {
+                            _uiState.value = _uiState.value.copy(
+                                isSubmitting = false,
+                                errorMessage = result.errorMessage ?: "转账失败",
+                                submissionBlocked = false,
+                                writeState = result.state,
+                                pendingRequest = pending.takeIf { result.isUnknown },
+                            )
+                        }
                     }
                 }
             }
@@ -263,8 +295,9 @@ class TransferViewModel(
         load(activityId, direction, force = true)
     }
 
-    fun preview(draft: TransferDraft) {
-        val state = _uiState.value
+    fun preview(draft: TransferDraft, clearNotice: Boolean = true) {
+        lastPreviewDraft = draft
+        val state = if (clearNotice) _uiState.value.copy(noticeMessage = null) else _uiState.value
         val amount = draft.amount.toBigDecimalOrNull()
         val allCandidates = state.candidates + state.onBehalfCandidates
         val candidate = draft.candidateKey?.let { key -> allCandidates.firstOrNull { it.candidateKey == key } }
@@ -285,39 +318,86 @@ class TransferViewModel(
             _uiState.value = state.copy(preview = null, previewErrorMessage = null, isPreviewing = false, previewRequired = true)
             return
         }
-        val input = PreviewSettlementInput(
+        if (state.isLoadingExpenseOptions && candidate.repaymentDebts.isEmpty()) {
+            previewGeneration += 1
+            _uiState.value = state.copy(isPreviewing = true, preview = null, previewErrorMessage = null, previewRequired = true)
+            return
+        }
+        val baseCurrency = state.baseCurrency.trim().uppercase()
+        val capByCurrency = buildMap {
+            candidate.currencyOptions.forEach { option ->
+                put(option.normalizedCurrencyCode, option.amount)
+            }
+            if (!containsKey(baseCurrency) && candidate.amount > BigDecimal.ZERO) {
+                put(baseCurrency, candidate.amount)
+            }
+        }
+        val expectedVersion = draft.expectedFinancialVersion
+            ?: candidate.currencyOptions.firstOrNull { it.normalizedCurrencyCode == currency }?.financialVersion
+            ?: candidate.currencyOptions.mapNotNull { it.financialVersion }.maxOrNull()
+        val snapshot = RepaymentSnapshot(
             activityId = draft.activityId,
+            baseCurrency = baseCurrency,
+            financialVersion = expectedVersion,
             fromParticipantId = candidate.fromParticipantId,
             toParticipantId = candidate.toParticipantId,
-            amount = amount,
-            currency = currency,
-            allocationMode = draft.allocationMode,
-            targetExpenseIds = draft.targetExpenseIds,
-            expectedFinancialVersion = draft.expectedFinancialVersion,
+            capByCurrency = capByCurrency,
+            debts = candidate.repaymentDebts,
+            allowEmptyDebtsFallback = candidate.repaymentDebts.isEmpty() && (expectedVersion == null || expectedVersion == 0L),
         )
-        val generation = ++previewGeneration
-        _uiState.value = state.copy(isPreviewing = true, preview = null, previewErrorMessage = null, previewRequired = true)
-        viewModelScope.launch {
-            repository.previewSettlement(input).fold(
-                onSuccess = { preview ->
-                    if (generation == previewGeneration) {
-                        _uiState.value = _uiState.value.copy(
-                            isPreviewing = false,
-                            preview = preview,
-                            previewErrorMessage = null,
-                        )
-                    }
-                },
-                onFailure = { error ->
-                    if (generation == previewGeneration) {
-                        _uiState.value = _uiState.value.copy(
-                            isPreviewing = false,
-                            preview = null,
-                            previewErrorMessage = messageFor(error),
-                        )
-                    }
-                },
+        previewGeneration += 1
+        when (
+            val result = LocalRepaymentPreviewEngine.preview(
+                snapshot = snapshot,
+                amount = amount,
+                currency = currency,
+                allocationMode = draft.allocationMode,
+                targetExpenseIds = draft.targetExpenseIds,
             )
+        ) {
+            is LocalRepaymentPreviewResult.Ready -> {
+                _uiState.value = state.copy(
+                    isPreviewing = false,
+                    preview = result.preview,
+                    previewErrorMessage = null,
+                    previewRequired = true,
+                )
+                if (parityChecker != null && result.preview.lines.isNotEmpty()) {
+                    parityChecker.checkRepayment(
+                        scope = viewModelScope,
+                        repository = repository,
+                        input = PreviewSettlementInput(
+                            activityId = draft.activityId,
+                            fromParticipantId = candidate.fromParticipantId,
+                            toParticipantId = candidate.toParticipantId,
+                            amount = amount,
+                            currency = currency,
+                            allocationMode = draft.allocationMode,
+                            targetExpenseIds = draft.targetExpenseIds,
+                            expectedFinancialVersion = expectedVersion,
+                        ),
+                        localPreview = result.preview,
+                    )
+                }
+            }
+            is LocalRepaymentPreviewResult.Rejected -> {
+                _uiState.value = state.copy(
+                    isPreviewing = false,
+                    preview = null,
+                    previewErrorMessage = result.userMessage,
+                    previewRequired = true,
+                )
+                if (result.reason == LocalRepaymentPreviewResult.Reason.STALE_SNAPSHOT &&
+                    autoReloadedVersionForActivity != (draft.activityId to expectedVersion)
+                ) {
+                    autoReloadedVersionForActivity = draft.activityId to expectedVersion
+                    val direction = loadedDirection ?: when (draft.mode) {
+                        com.ffocalors.sharedledger.ui.screens.TransferMode.TRANSFER -> SettlementDirection.TRANSFER
+                        com.ffocalors.sharedledger.ui.screens.TransferMode.RECEIVE -> SettlementDirection.RECEIVE
+                    }
+                    load(draft.activityId, direction, force = true)
+                }
+            }
         }
     }
 
@@ -327,7 +407,7 @@ class TransferViewModel(
     ) {
         if (_uiState.value.isSubmitting) return
         val amount = pending.amount.toBigDecimalOrNull() ?: return
-        _uiState.value = _uiState.value.copy(isSubmitting = true, errorMessage = null)
+        _uiState.value = _uiState.value.copy(isSubmitting = true, errorMessage = null, noticeMessage = null)
         viewModelScope.launch {
             val input = CreateSettlementTransferInput(
                 activityId = pending.activityId,
@@ -354,12 +434,22 @@ class TransferViewModel(
                 )
                 onSuccess(result.value)
             } else {
-                _uiState.value = _uiState.value.copy(
-                    isSubmitting = false,
-                    errorMessage = result.errorMessage ?: "转账失败",
-                    writeState = result.state,
-                    pendingRequest = pending,
-                )
+                if (!result.isUnknown) removePendingRequest(pending)
+                if (result.isUnknown || result.isStaleVersion) {
+                    queryCache.invalidatePrefix("transfer-query:${pending.activityId}:")
+                    invalidateFinancialReadCaches(pending.activityId)
+                }
+                if (result.isStaleVersion) {
+                    val direction = loadedDirection ?: pending.direction
+                    refreshAfterStaleVersion(pending.activityId, direction)
+                } else {
+                    _uiState.value = _uiState.value.copy(
+                        isSubmitting = false,
+                        errorMessage = result.errorMessage ?: "转账失败",
+                        writeState = result.state,
+                        pendingRequest = pending.takeIf { result.isUnknown },
+                    )
+                }
             }
         }
     }
@@ -378,30 +468,88 @@ class TransferViewModel(
         }
     }
 
+    private suspend fun refreshAfterStaleVersion(
+        activityId: String,
+        direction: SettlementDirection,
+    ) {
+        val key = contextKey(activityId, direction)
+        _uiState.value = _uiState.value.copy(
+            isSubmitting = false,
+            isRefreshing = true,
+            pendingRequest = null,
+            submissionBlocked = false,
+            writeState = TransferWriteState.FAILED,
+            errorMessage = null,
+            noticeMessage = STALE_VERSION_RECALCULATED_MESSAGE,
+        )
+        queryCache.getOrLoad(key, forceRefresh = true) {
+            repository.loadContext(activityId, direction)
+        }.fold(
+            onSuccess = { context ->
+                val hasCandidates = context.candidates.isNotEmpty() || context.onBehalfCandidates.isNotEmpty()
+                _uiState.value = toUiState(context, direction).copy(
+                    isRefreshing = false,
+                    isLoadingExpenseOptions = hasCandidates,
+                    pendingRequest = readPendingRequest(activityId, direction),
+                    writeState = TransferWriteState.FAILED,
+                    errorMessage = null,
+                    noticeMessage = STALE_VERSION_RECALCULATED_MESSAGE,
+                )
+                enrichExpenseOptions(context)
+                val updatedDraft = lastPreviewDraft?.takeIf { it.activityId == activityId }
+                    ?.copy(expectedFinancialVersion = null)
+                updatedDraft?.let { preview(it, clearNotice = false) }
+                _uiState.value = _uiState.value.copy(
+                    errorMessage = null,
+                    noticeMessage = STALE_VERSION_RECALCULATED_MESSAGE,
+                    writeState = TransferWriteState.FAILED,
+                )
+            },
+            onFailure = { error ->
+                _uiState.value = _uiState.value.copy(
+                    isRefreshing = false,
+                    isLoadingExpenseOptions = false,
+                    errorMessage = messageFor(error),
+                    noticeMessage = null,
+                )
+            },
+        )
+    }
+
     private suspend fun enrichExpenseOptions(
         context: com.ffocalors.sharedledger.data.transfer.SettlementContext,
     ) {
         val candidates = context.candidates + context.onBehalfCandidates
-        if (candidates.isEmpty()) return
-        val enriched = candidates.map { candidate ->
-            val currencies = (candidate.currencyOptions.map { it.normalizedCurrencyCode } + context.baseCurrency)
-                .distinct()
-            val rows = currencies.flatMap { currency ->
-                repository.loadExpenseCandidates(
-                    activityId = context.activityId,
-                    fromParticipantId = candidate.fromParticipantId,
-                    toParticipantId = candidate.toParticipantId,
-                    currency = currency,
-                ).getOrDefault(emptyList())
-            }.distinctBy { it.expenseId }
-            candidate.copy(expenseOptions = rows)
+        if (candidates.isEmpty()) {
+            _uiState.value = _uiState.value.copy(isLoadingExpenseOptions = false)
+            return
+        }
+        val enriched = coroutineScope {
+            candidates.map { candidate ->
+                async {
+                    val debts = repository.loadRepaymentDebts(
+                        activityId = context.activityId,
+                        fromParticipantId = candidate.fromParticipantId,
+                        toParticipantId = candidate.toParticipantId,
+                        baseCurrency = context.baseCurrency,
+                    ).getOrDefault(emptyList())
+                    candidate.copy(
+                        expenseOptions = deriveExpenseOptions(debts),
+                        repaymentDebts = debts,
+                    )
+                }
+            }.awaitAll()
         }
         val byKey = enriched.associateBy { it.candidateKey }
         val latest = _uiState.value
         _uiState.value = latest.copy(
             candidates = latest.candidates.mapNotNull { item -> byKey[item.candidateKey]?.let(::toUi) },
             onBehalfCandidates = latest.onBehalfCandidates.mapNotNull { item -> byKey[item.candidateKey]?.let(::toUi) },
+            isLoadingExpenseOptions = false,
         )
+        lastPreviewDraft?.takeIf { it.activityId == context.activityId }
+            ?.copy(expectedFinancialVersion = null)
+            ?.let { preview(it, clearNotice = false) }
     }
 
     fun clearSessionCache() = queryCache.clear()
@@ -430,6 +578,7 @@ class TransferViewModel(
         onBehalfOptions = candidate.onBehalfOptions,
         currencyOptions = candidate.currencyOptions,
         expenseOptions = candidate.expenseOptions,
+        repaymentDebts = candidate.repaymentDebts,
         claimedUserId = candidate.claimedUserId,
         avatarStyle = candidate.avatarStyle,
     )
@@ -575,6 +724,7 @@ class TransferViewModel(
             currentUserId = currentUserId,
             requestStore = requestStore ?: context?.let(::PreferencesTransferRequestStore)
                 ?: InMemoryTransferRequestStore(),
+            parityChecker = if (BuildConfig.DEBUG) LocalPreviewParityChecker(enabled = true) else null,
         ) as T
     }
 }

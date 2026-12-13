@@ -6,6 +6,14 @@ import com.ffocalors.sharedledger.data.transfer.SettlementCandidate
 import com.ffocalors.sharedledger.data.transfer.SettlementCandidateKind
 import com.ffocalors.sharedledger.data.transfer.SettlementContext
 import com.ffocalors.sharedledger.data.transfer.SettlementDirection
+import com.ffocalors.sharedledger.data.transfer.PreviewSettlementInput
+import com.ffocalors.sharedledger.data.transfer.SettlementAllocationMode
+import com.ffocalors.sharedledger.data.transfer.SettlementCurrencyOption
+import com.ffocalors.sharedledger.data.transfer.SettlementPreview
+import com.ffocalors.sharedledger.domain.settlement.RepaymentDebtRow
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import com.ffocalors.sharedledger.data.transfer.SettlementParticipant
 import com.ffocalors.sharedledger.data.transfer.SettlementTransferResult
 import com.ffocalors.sharedledger.data.transfer.TransferRepository
@@ -282,6 +290,228 @@ class TransferViewModelTest {
         assertEquals("hzl", repository.lastInput?.fromParticipantId)
         assertEquals("whr", repository.lastInput?.toParticipantId)
         assertEquals("hzl", repository.lastInput?.onBehalfOfParticipantId)
+    }
+
+    @Test
+    fun previewCalculatesLocallyWithoutCallingPreviewRpc() = runTest(dispatcher) {
+        Dispatchers.setMain(dispatcher)
+        val repository = LocalPreviewTestRepository()
+        val viewModel = TransferViewModel(repository)
+        viewModel.load("activity-1", SettlementDirection.TRANSFER)
+        advanceUntilIdle()
+
+        viewModel.preview(
+            TransferDraft(
+                activityId = "activity-1",
+                ledgerUnitId = null,
+                mode = TransferMode.TRANSFER,
+                participantId = "creditor",
+                amount = "25.0",
+                currency = "CNY",
+                allocationMode = SettlementAllocationMode.FIFO,
+                expectedFinancialVersion = 3L,
+            ),
+        )
+
+        assertEquals(0, repository.previewCalls.get())
+        assertEquals(1, repository.loadRepaymentDebtsCalls.get())
+        assertFalse(viewModel.uiState.value.isPreviewing)
+        val preview = viewModel.uiState.value.preview
+        assertNotNull(preview)
+        assertEquals(2, preview!!.lines.size)
+        assertEquals("exp-1", preview.lines[0].expenseId)
+        assertEquals(0, BigDecimal("20.0").compareTo(preview.lines[0].amount))
+        assertEquals("exp-2", preview.lines[1].expenseId)
+        assertEquals(0, BigDecimal("5.0").compareTo(preview.lines[1].amount))
+    }
+
+    @Test
+    fun staleVersionOnSubmitCleansPendingRequestReloadsAndRecalculatesPreview() = runTest(dispatcher) {
+        Dispatchers.setMain(dispatcher)
+        val store = InMemoryTransferRequestStore()
+        val repository = StaleVersionTransferRepository()
+        val viewModel = TransferViewModel(
+            repository = repository,
+            currentUserId = "user-1",
+            requestStore = store,
+        )
+        viewModel.load("activity-1", SettlementDirection.TRANSFER)
+        advanceUntilIdle()
+
+        val initialDraft = TransferDraft(
+            activityId = "activity-1",
+            ledgerUnitId = null,
+            mode = TransferMode.TRANSFER,
+            participantId = "creditor",
+            amount = "30.0",
+            currency = "CNY",
+            allocationMode = SettlementAllocationMode.FIFO,
+            expectedFinancialVersion = 3L,
+        )
+        viewModel.preview(initialDraft)
+        assertNotNull(viewModel.uiState.value.preview)
+
+        viewModel.submit(initialDraft)
+        advanceUntilIdle()
+
+        assertNull(viewModel.uiState.value.errorMessage)
+        assertEquals(STALE_VERSION_RECALCULATED_MESSAGE, viewModel.uiState.value.noticeMessage)
+        assertNull(viewModel.uiState.value.pendingRequest)
+        assertTrue(store.read("user-1", "activity-1", SettlementDirection.TRANSFER).isEmpty())
+        assertEquals(2, repository.loadContextCalls.get())
+        val updatedPreview = viewModel.uiState.value.preview
+        assertNotNull(updatedPreview)
+        assertEquals(4L, updatedPreview!!.financialVersion)
+        assertEquals(0, BigDecimal("30.0").compareTo(updatedPreview.lines.single().amount))
+
+        viewModel.submit(initialDraft.copy(expectedFinancialVersion = 4L))
+        advanceUntilIdle()
+        assertEquals(2, repository.createCalls.get())
+        assertNotEquals(repository.requestIds[0], repository.requestIds[1])
+        assertEquals(4L, repository.inputs[1].expectedFinancialVersion)
+        assertNull(viewModel.uiState.value.errorMessage)
+        assertNull(viewModel.uiState.value.noticeMessage)
+    }
+
+    private class LocalPreviewTestRepository : TransferRepository {
+        val previewCalls = AtomicInteger()
+        val loadRepaymentDebtsCalls = AtomicInteger()
+
+        override suspend fun loadContext(activityId: String, direction: SettlementDirection) = Result.success(
+            SettlementContext(
+                activityId = activityId,
+                currentParticipantId = "debtor",
+                currentParticipantName = "我",
+                baseCurrency = "CNY",
+                multiCurrencyEnabled = true,
+                candidates = listOf(
+                    SettlementCandidate(
+                        participantId = "creditor",
+                        participantName = "Alice",
+                        amount = BigDecimal("50.0"),
+                        fromParticipantId = "debtor",
+                        fromParticipantName = "我",
+                        toParticipantId = "creditor",
+                        toParticipantName = "Alice",
+                        currencyOptions = listOf(
+                            SettlementCurrencyOption("CNY", BigDecimal("50.0"), BigDecimal("50.0"), financialVersion = 3L),
+                            SettlementCurrencyOption("USD", BigDecimal("4.0000"), BigDecimal("30.0"), financialVersion = 3L),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        override suspend fun loadRepaymentDebts(
+            activityId: String,
+            fromParticipantId: String,
+            toParticipantId: String,
+            baseCurrency: String,
+        ): Result<List<RepaymentDebtRow>> {
+            loadRepaymentDebtsCalls.incrementAndGet()
+            return Result.success(
+                listOf(
+                    RepaymentDebtRow(
+                        expenseId = "exp-1",
+                        debtorParticipantId = fromParticipantId,
+                        creditorParticipantId = toParticipantId,
+                        debtCurrency = "CNY",
+                        remainingOriginalAmount = BigDecimal("20.0000"),
+                        remainingBaseAmount = BigDecimal("20.0"),
+                        occurredAt = "2026-09-18T10:00:00Z",
+                        financialVersion = 3L,
+                        serverOrder = 0,
+                    ),
+                    RepaymentDebtRow(
+                        expenseId = "exp-2",
+                        debtorParticipantId = fromParticipantId,
+                        creditorParticipantId = toParticipantId,
+                        debtCurrency = "USD",
+                        remainingOriginalAmount = BigDecimal("4.0000"),
+                        remainingBaseAmount = BigDecimal("30.0"),
+                        occurredAt = "2026-09-19T10:00:00Z",
+                        financialVersion = 3L,
+                        serverOrder = 1,
+                    ),
+                ),
+            )
+        }
+
+        override suspend fun previewSettlement(input: PreviewSettlementInput): Result<SettlementPreview> {
+            previewCalls.incrementAndGet()
+            return super.previewSettlement(input)
+        }
+
+        override suspend fun createSettlement(input: CreateSettlementTransferInput) =
+            Result.success(SettlementTransferResult("transfer-1", input.amount, input.currency, 4L))
+    }
+
+    private class StaleVersionTransferRepository : TransferRepository {
+        val loadContextCalls = AtomicInteger()
+        val createCalls = AtomicInteger()
+        val requestIds = mutableListOf<String?>()
+        val inputs = mutableListOf<CreateSettlementTransferInput>()
+
+        override suspend fun loadContext(activityId: String, direction: SettlementDirection): Result<SettlementContext> {
+            val call = loadContextCalls.incrementAndGet()
+            val version = if (call == 1) 3L else 4L
+            return Result.success(
+                SettlementContext(
+                    activityId = activityId,
+                    currentParticipantId = "debtor",
+                    currentParticipantName = "我",
+                    baseCurrency = "CNY",
+                    candidates = listOf(
+                        SettlementCandidate(
+                            participantId = "creditor",
+                            participantName = "Alice",
+                            amount = BigDecimal("50.0"),
+                            fromParticipantId = "debtor",
+                            fromParticipantName = "我",
+                            toParticipantId = "creditor",
+                            toParticipantName = "Alice",
+                            currencyOptions = listOf(
+                                SettlementCurrencyOption("CNY", BigDecimal("50.0"), BigDecimal("50.0"), financialVersion = version),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        }
+
+        override suspend fun loadRepaymentDebts(
+            activityId: String,
+            fromParticipantId: String,
+            toParticipantId: String,
+            baseCurrency: String,
+        ): Result<List<RepaymentDebtRow>> {
+            val version = if (loadContextCalls.get() <= 1) 3L else 4L
+            return Result.success(
+                listOf(
+                    RepaymentDebtRow(
+                        expenseId = "exp-fresh",
+                        debtorParticipantId = fromParticipantId,
+                        creditorParticipantId = toParticipantId,
+                        debtCurrency = "CNY",
+                        remainingOriginalAmount = BigDecimal("50.0000"),
+                        remainingBaseAmount = BigDecimal("50.0"),
+                        occurredAt = "2026-09-18T10:00:00Z",
+                        financialVersion = version,
+                    ),
+                ),
+            )
+        }
+
+        override suspend fun createSettlement(input: CreateSettlementTransferInput): Result<SettlementTransferResult> {
+            val call = createCalls.incrementAndGet()
+            requestIds += input.requestId
+            inputs += input
+            return if (call == 1) {
+                Result.failure(RuntimeException("SQLSTATE 40001: financial_version mismatch; refresh the plan"))
+            } else {
+                Result.success(SettlementTransferResult("transfer-2", input.amount, input.currency, 5L))
+            }
+        }
     }
 
     private class FakeTransferRepository : TransferRepository {

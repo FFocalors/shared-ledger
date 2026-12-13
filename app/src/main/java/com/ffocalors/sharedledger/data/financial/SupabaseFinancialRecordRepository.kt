@@ -225,15 +225,17 @@ internal class SupabaseFinancialRecordRepository(
     }
 }
 
-internal fun <T> mapFinancialWriteError(error: Throwable): FinancialWriteResult<T> = when (error) {
-    is FinancialWriteCommittedException -> FinancialWriteResult.committedRefreshFailure(
+internal fun <T> mapFinancialWriteError(error: Throwable): FinancialWriteResult<T> = when {
+    error is FinancialWriteCommittedException -> FinancialWriteResult.committedRefreshFailure(
         operationId = error.operationId,
         message = error.userMessage,
     )
-    is FinancialWriteUnknownException -> FinancialWriteResult.unknown(
+    error is FinancialWriteUnknownException -> FinancialWriteResult.unknown(
         operationId = error.operationId,
         message = error.userMessage,
     )
+    FinancialErrorMapper.isStaleVersion(error) ->
+        FinancialWriteResult.staleVersion(FinancialErrorMapper.toUserMessage(error))
     else -> FinancialWriteResult.failure(FinancialErrorMapper.toUserMessage(error))
 }
 
@@ -313,6 +315,15 @@ private fun isFinalSettlementModeConstraint(text: String): Boolean =
         text.contains("invalid final settlement mode", true)
 
 object FinancialErrorMapper {
+    fun isStaleVersion(error: Throwable): Boolean {
+        val text = generateSequence(error) { it.cause }.joinToString(" ") { it.message.orEmpty() }
+        val code = financialErrorCode(text)
+        return code == "40001" ||
+            code == "40P01" ||
+            text.contains("financial_version mismatch", ignoreCase = true) ||
+            text.contains("expected financial version", ignoreCase = true)
+    }
+
     fun failureKind(error: Throwable): ReadFailureKind {
         val text = generateSequence(error) { it.cause }.joinToString(" ") { it.message.orEmpty() }
         val code = financialErrorCode(text)

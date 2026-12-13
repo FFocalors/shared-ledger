@@ -1932,7 +1932,15 @@ private fun AuthenticatedNavHost(
             val contextState by financialReadViewModel.contextState(activityId).collectAsState()
             var submitting by remember(activityId) { mutableStateOf(false) }
             var actionError by remember(activityId) { mutableStateOf<String?>(null) }
+            var actionNotice by remember(activityId) { mutableStateOf<String?>(null) }
             var prepaymentPreview by remember(activityId) { mutableStateOf<com.ffocalors.sharedledger.data.financial.PrepaymentPreview?>(null) }
+            val prepaymentParityChecker = remember {
+                if (com.ffocalors.sharedledger.BuildConfig.DEBUG) {
+                    com.ffocalors.sharedledger.ui.debug.LocalPreviewParityChecker(enabled = true)
+                } else {
+                    null
+                }
+            }
             val scope = androidx.compose.runtime.rememberCoroutineScope()
             androidx.compose.runtime.LaunchedEffect(activityId) {
                 if (activityId.isNotBlank()) {
@@ -1986,30 +1994,47 @@ private fun AuthenticatedNavHost(
                         ?: readOnlyError
                         ?: contextState.errorMessage
                         ?: activityDetailState.errorMessage,
+                    noticeMessage = actionNotice,
                     onRetry = { financialReadViewModel.loadContext(activityId, force = true) },
                     onBack = { navController.navigateUp() },
                     preview = prepaymentPreview,
                     onPreviewRequested = { ownerId, custodianId, amount, currency, onBehalfOfParticipantId ->
-                        contextState.data?.let { contextValue ->
+                        val contextValue = contextState.data
+                        if (contextValue == null) {
                             prepaymentPreview = null
-                            scope.launch {
-                                val result = financialRepository.previewPrepayment(
-                                    PrepaymentInput(
-                                        activityId = activityId,
-                                        ownerParticipantId = ownerId,
-                                        custodianParticipantId = custodianId,
-                                        amount = amount,
-                                        occurredAt = Instant.now().toString(),
-                                        onBehalfOfParticipantId = onBehalfOfParticipantId.takeIf { mode == PrepaymentMode.RETURN },
-                                        currency = currency,
-                                        sourceFinancialVersion = contextValue.financialVersion,
-                                    ),
+                        } else {
+                            when (
+                                val local = com.ffocalors.sharedledger.domain.settlement.LocalPrepaymentPreviewEngine.preview(
+                                    context = contextValue,
+                                    ownerParticipantId = ownerId,
+                                    custodianParticipantId = custodianId,
+                                    amount = amount,
+                                    currency = currency,
                                 )
-                                if (result is com.ffocalors.sharedledger.data.financial.FinancialReadResult.Success) {
-                                    prepaymentPreview = result.value
+                            ) {
+                                is com.ffocalors.sharedledger.domain.settlement.LocalPrepaymentPreviewResult.Ready -> {
+                                    prepaymentPreview = local.preview
+                                    prepaymentParityChecker?.checkPrepayment(
+                                        scope = scope,
+                                        repository = financialRepository,
+                                        input = PrepaymentInput(
+                                            activityId = activityId,
+                                            ownerParticipantId = ownerId,
+                                            custodianParticipantId = custodianId,
+                                            amount = amount,
+                                            occurredAt = Instant.now().toString(),
+                                            onBehalfOfParticipantId = onBehalfOfParticipantId.takeIf { mode == PrepaymentMode.RETURN },
+                                            currency = currency,
+                                            sourceFinancialVersion = contextValue.financialVersion,
+                                        ),
+                                        localPreview = local.preview,
+                                    )
+                                }
+                                is com.ffocalors.sharedledger.domain.settlement.LocalPrepaymentPreviewResult.Rejected -> {
+                                    prepaymentPreview = null
                                 }
                             }
-                            }
+                        }
                     },
                     onSubmit = { ownerId, custodianId, amount, currency, onBehalfOfParticipantId ->
                     val endpointIds = setOf(ownerId, custodianId)
@@ -2032,6 +2057,7 @@ private fun AuthenticatedNavHost(
                     } else if (!submitting) {
                         submitting = true
                         actionError = null
+                        actionNotice = null
                         val previewVersion = prepaymentPreview
                             ?.takeIf {
                                 it.ownerParticipantId == ownerId &&
@@ -2072,9 +2098,14 @@ private fun AuthenticatedNavHost(
                                 }
                             } else {
                                 if (result.isUnknown) financialReadViewModel.invalidateActivity(activityId)
-                                actionError = result.errorMessage
-                                if (listOf("version", "版本", "过期", "最新").any { token -> result.errorMessage.orEmpty().contains(token, ignoreCase = true) }) {
+                                val isVersionMismatch = result.isStaleVersion ||
+                                    listOf("version", "版本", "过期", "最新").any { token -> result.errorMessage.orEmpty().contains(token, ignoreCase = true) }
+                                if (isVersionMismatch) {
+                                    actionError = null
+                                    actionNotice = com.ffocalors.sharedledger.ui.transfer.STALE_VERSION_RECALCULATED_MESSAGE
                                     financialReadViewModel.loadContext(activityId, force = true)
+                                } else {
+                                    actionError = result.errorMessage
                                 }
                             }
                         }

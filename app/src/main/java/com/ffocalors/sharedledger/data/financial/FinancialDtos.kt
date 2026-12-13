@@ -152,6 +152,16 @@ internal data class FinancialExpensePartyRowDto(
 )
 
 @Serializable
+internal data class FinancialBilateralDebtRowDto(
+    @SerialName("debtor_participant_id") val debtorParticipantId: String,
+    @SerialName("creditor_participant_id") val creditorParticipantId: String,
+    val currency: String? = null,
+    val amount: JsonElement? = null,
+    @SerialName("original_amount") val originalAmount: JsonElement? = null,
+    @SerialName("base_amount") val baseAmount: JsonElement? = null,
+)
+
+@Serializable
 internal data class FinancialActivityRowDto(
     @SerialName("base_currency") val baseCurrency: String,
     @SerialName("created_by") val createdBy: String? = null,

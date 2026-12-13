@@ -46,6 +46,7 @@ data class FinancialWriteResult<out T>(
     },
     /** Server-side identifier returned by a committed RPC, when its follow-up refresh failed. */
     val committedOperationId: String? = null,
+    val isStaleVersion: Boolean = false,
 ) {
     val isSuccess: Boolean get() = state == FinancialWriteState.SUCCEEDED && value != null
     val isCommitted: Boolean get() = state == FinancialWriteState.COMMITTED_REFRESH_FAILED
@@ -55,6 +56,8 @@ data class FinancialWriteResult<out T>(
         fun <T> success(value: T): FinancialWriteResult<T> = FinancialWriteResult(value)
         fun <T> failure(message: String): FinancialWriteResult<T> =
             FinancialWriteResult(value = null, errorMessage = message, requiresRefresh = false)
+        fun <T> staleVersion(message: String): FinancialWriteResult<T> =
+            FinancialWriteResult(value = null, errorMessage = message, requiresRefresh = true, isStaleVersion = true)
 
         fun <T> committedRefreshFailure(operationId: String, message: String): FinancialWriteResult<T> =
             FinancialWriteResult(
@@ -90,6 +93,14 @@ data class PrepaymentAccount(
     val baseUsedAmount: BigDecimal? = null,
 )
 
+data class BilateralDebtSnapshot(
+    val debtorParticipantId: String,
+    val creditorParticipantId: String,
+    val currency: String,
+    val originalAmount: BigDecimal,
+    val baseAmount: BigDecimal,
+)
+
 data class FinancialContext(
     val activityId: String,
     val currency: String,
@@ -103,6 +114,7 @@ data class FinancialContext(
     val multiCurrencyEnabled: Boolean = false,
     val supportedCurrencies: List<String> = listOf(currency),
     val financialVersion: Long = 0L,
+    val bilateralDebts: List<BilateralDebtSnapshot> = emptyList(),
 )
 
 data class PrepaymentPreview(

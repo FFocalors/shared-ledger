@@ -1,5 +1,6 @@
 package com.ffocalors.sharedledger.data.transfer
 
+import com.ffocalors.sharedledger.domain.settlement.RepaymentDebtRow
 import java.math.BigDecimal
 
 enum class SettlementDirection {
@@ -49,6 +50,7 @@ data class SettlementCandidate(
     val avatarStyle: String? = null,
     val currencyOptions: List<SettlementCurrencyOption> = emptyList(),
     val expenseOptions: List<SettlementExpenseOption> = emptyList(),
+    val repaymentDebts: List<RepaymentDebtRow> = emptyList(),
 ) {
     /** Stable identity for one directed bilateral debt, even when the target repeats. */
     val candidateKey: String
@@ -156,6 +158,7 @@ data class TransferWriteResult<out T>(
     } else {
         TransferWriteState.FAILED
     },
+    val isStaleVersion: Boolean = false,
 ) {
     val isSuccess: Boolean get() = state == TransferWriteState.SUCCEEDED && value != null
     val isUnknown: Boolean get() = state == TransferWriteState.UNKNOWN
@@ -163,6 +166,11 @@ data class TransferWriteResult<out T>(
     companion object {
         fun <T> success(value: T) = TransferWriteResult(value = value)
         fun <T> failure(message: String) = TransferWriteResult<T>(errorMessage = message)
+        fun <T> staleVersion(message: String) = TransferWriteResult<T>(
+            errorMessage = message,
+            state = TransferWriteState.FAILED,
+            isStaleVersion = true,
+        )
         fun <T> unknown(message: String) = TransferWriteResult<T>(
             errorMessage = message,
             state = TransferWriteState.UNKNOWN,

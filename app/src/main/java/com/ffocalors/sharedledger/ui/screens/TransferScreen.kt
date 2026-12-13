@@ -63,6 +63,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -311,7 +312,13 @@ fun TransferScreen(
 
     LaunchedEffect(selected?.candidateKey, selectedCurrency) {
         val available = selected?.expenseOptions.orEmpty()
-            .filter { selectedCurrency == state.baseCurrency || it.normalizedCurrencyCode == selectedCurrency }
+            .filter {
+                if (selectedCurrency == state.baseCurrency) {
+                    it.remainingBaseAmount > BigDecimal.ZERO
+                } else {
+                    it.normalizedCurrencyCode == selectedCurrency && it.remainingOriginalAmount > BigDecimal.ZERO
+                }
+            }
             .map { it.expenseId }
             .toSet()
         selectedExpenseIds = selectedExpenseIds intersect available
@@ -337,7 +344,11 @@ fun TransferScreen(
     val selectedAmountCap = selectedCurrencyOption?.amount ?: BigDecimal.ZERO
 
     val eligibleExpenses = selected?.expenseOptions.orEmpty().filter { expense ->
-        selectedCurrency == state.baseCurrency || expense.normalizedCurrencyCode == selectedCurrency
+        if (selectedCurrency == state.baseCurrency) {
+            expense.remainingBaseAmount > BigDecimal.ZERO
+        } else {
+            expense.normalizedCurrencyCode == selectedCurrency && expense.remainingOriginalAmount > BigDecimal.ZERO
+        }
     }
 
     val selectedExpenseCap = eligibleExpenses
@@ -597,6 +608,21 @@ fun TransferScreen(
                             ),
                         verticalArrangement = Arrangement.spacedBy(SharedLedgerSpacing.MediumLarge),
                     ) {
+                        state.noticeMessage?.takeIf { it.isNotBlank() }?.let { notice ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = SharedLedgerRadius.Medium,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                            ) {
+                                Text(
+                                    text = notice,
+                                    style = SharedLedgerTextStyles.BodySecondary,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(SharedLedgerSpacing.Medium),
+                                )
+                            }
+                        }
+
                         // 1. 范围选择：仅在允许代记时出现，采用紧凑的 SegmentedControl
                         if (state.canActOnBehalf) {
                             SegmentedControl(
@@ -1687,7 +1713,7 @@ private fun AllocationStrategySection(
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                text = "正在核对抵扣试算…",
+                                text = "正在加载可抵扣账单…",
                                 style = SharedLedgerTextStyles.Label,
                                 color = MaterialTheme.colorScheme.primary,
                             )
